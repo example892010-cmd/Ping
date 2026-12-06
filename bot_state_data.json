@@ -1,0 +1,18 @@
+{
+  "admins": [],
+  "fsub_channels": [],
+  "fsub_join_requests": {},
+  "fsub_stats": {},
+  "user_profiles": {},
+  "fsub_message": null,
+  "welcome_message": null,
+  "stats": {
+    "total_users": 0,
+    "total_links": 0,
+    "total_files": 0,
+    "total_views": 0
+  },
+  "users": [],
+  "_state_message_id": null,
+  "_revision": 0
+}
