@@ -675,13 +675,54 @@ async def _verify_bot_can_manage_invites(client: Client, channel_id: int):
             )
 
 
+async def _has_live_pending_fsub_request(client: Client, channel_id: int, user_id: int) -> bool:
+    """Return True only while Telegram still lists this user's join request as pending.
+
+    The saved request history is retained for statistics, but it must never act
+    as a permanent access grant. This prevents a user whose request was accepted
+    and who later left the channel from bypassing FSUB on an old file link.
+    """
+    if not hasattr(client, "get_chat_join_requests"):
+        return False
+
+    try:
+        pending_iter = client.get_chat_join_requests(int(channel_id))
+        is_pending = False
+        if hasattr(pending_iter, "__aiter__"):
+            async for joiner in pending_iter:
+                user = getattr(joiner, "user", None)
+                if user and int(getattr(user, "id", 0) or 0) == int(user_id):
+                    is_pending = True
+                    break
+        else:
+            for joiner in pending_iter:
+                user = getattr(joiner, "user", None)
+                if user and int(getattr(user, "id", 0) or 0) == int(user_id):
+                    is_pending = True
+                    break
+
+        if is_pending:
+            await bot.state_store.record_fsub_pending(channel_id, user_id)
+            return True
+
+        # Keep historical request counts, but close the access/pending state.
+        await bot.state_store.record_fsub_rejected_or_withdrawn(channel_id, user_id)
+        return False
+    except Exception as exc:
+        # Fail closed if Telegram cannot confirm that the request is still pending.
+        logger.warning(
+            "Could not verify live FSUB join request (channel=%s, user=%s): %s",
+            channel_id, user_id, exc,
+        )
+        return False
+
+
 async def check_fsub(client: Client, user_id: int) -> List[Dict]:
     """Return channels the user still needs to satisfy for FSUB.
 
-    Normal channels require confirmed membership. For a channel configured
-    for join requests, a join request recorded by the chat_join_request
-    handler is sufficient while it is pending; Telegram reports such users
-    as NOT_MEMBER, so get_chat_member() must not reject them.
+    Membership is checked against Telegram on every link open. For join-request
+    channels, a request is sufficient only while Telegram still lists it as
+    pending; an old accepted/request record never grants permanent access.
     """
     # The persisted admin-managed list is authoritative. An empty list means
     # FSUB is disabled.
@@ -694,28 +735,22 @@ async def check_fsub(client: Client, user_id: int) -> List[Dict]:
         is_request_channel = bool(
             ch.get("join_request") or ch.get("type") == "join_request"
         )
-
-        # A pending request is stored by record_fsub_join_request().
-        # It counts as verified immediately; do not test membership first.
-        if is_request_channel and channel_id:
-            try:
-                if bot.state_store.has_fsub_join_request(channel_id, user_id):
-                    logger.info(
-                        "FSUB join request verified: channel=%s user=%s",
-                        channel_id,
-                        user_id,
-                    )
-                    continue
-            except Exception:
-                logger.exception(
-                    "Could not check saved FSUB join request: channel=%s user=%s",
-                    channel_id,
-                    user_id,
-                )
+        has_saved_request = bool(
+            is_request_channel
+            and channel_id
+            and bot.state_store.has_fsub_join_request(channel_id, user_id)
+        )
 
         try:
             member = await client.get_chat_member(chat_identifier, user_id)
             if not _is_joined_member(member):
+                # A pending join request remains a valid FSUB completion only
+                # while it is actually pending in Telegram right now.
+                if has_saved_request and await _has_live_pending_fsub_request(
+                    client, channel_id, user_id
+                ):
+                    continue
+
                 waiting = dict(ch)
                 timer_minutes = int(waiting.get("timer_minutes") or 0)
                 if timer_minutes > 0:
@@ -733,21 +768,21 @@ async def check_fsub(client: Client, user_id: int) -> List[Dict]:
                         waiting["invite_unavailable"] = True
                         logger.warning("Could not create timed FSUB invite for channel %s: %s", channel_id, exc)
                 unjoined.append(waiting)
-            elif is_request_channel and channel_id:
-                # If the request was approved, count it as accepted.
-                try:
-                    if bot.state_store.has_fsub_join_request(channel_id, user_id):
-                        await bot.state_store.record_fsub_member(
-                            channel_id, user_id, accepted=True
-                        )
-                except Exception:
-                    logger.exception(
-                        "Could not update accepted FSUB request statistics."
-                    )
-            elif channel_id:
+            elif has_saved_request:
+                # An accepted request is membership only while Telegram confirms
+                # the user is still in the channel. Mark it accepted to clear its
+                # pending state for any future re-check after leaving.
+                await bot.state_store.record_fsub_member(
+                    channel_id, user_id, accepted=True
+                )
+            elif channel_id and not is_request_channel:
                 await bot.state_store.record_fsub_member(channel_id, user_id)
 
         except UserNotParticipant:
+            if has_saved_request and await _has_live_pending_fsub_request(
+                client, channel_id, user_id
+            ):
+                continue
             unjoined.append(ch)
         except Exception as exc:
             logger.warning(
@@ -758,7 +793,6 @@ async def check_fsub(client: Client, user_id: int) -> List[Dict]:
             unjoined.append(ch)
 
     return unjoined
-
 
 async def _refresh_fsub_request_stats(client: Client, channel: Dict) -> None:
     """Reconcile saved requests with Telegram's current pending-request list.
@@ -988,7 +1022,6 @@ async def _deliver_start_payload(client: Client, user_id: int, message: Message,
                     sent_count += 1
                 else:
                     failed_count += 1
-                await asyncio.sleep(0.1)
             await bot.state_store.update_stats(total_views=1)
             if sent_count == 0:
                 return await message.reply_text("❌ No files in this FileStore-Yato link are available in its original archive channel.")
@@ -1035,7 +1068,6 @@ async def _deliver_start_payload(client: Client, user_id: int, message: Message,
                     sent_count += 1
                 else:
                     failed_count += 1
-                await asyncio.sleep(0.1)
             await bot.state_store.update_stats(total_views=1)
             if sent_count == 0:
                 return await message.reply_text("❌ No files in this batch are available.")
@@ -2076,9 +2108,16 @@ async def callback_router(client: Client, query: CallbackQuery):
             )
             return await query.answer("⚠️ You still haven't joined all required channels!", show_alert=True)
         await query.answer("✅ Verification passed!")
-        await query.message.delete()
         if param:
-            return await _process_start_payload(client, user_id, query.message, param)
+            try:
+                return await _process_start_payload(client, user_id, query.message, param)
+            finally:
+                # Do not make file delivery wait for this extra Telegram API call.
+                try:
+                    await query.message.delete()
+                except Exception as exc:
+                    logger.debug("Could not remove verified FSUB prompt: %s", exc)
+        await query.message.delete()
         return await _reply_welcome(query.message, query.from_user.first_name)
 
     if data == "gen_link_finish":
