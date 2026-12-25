@@ -1019,7 +1019,32 @@ async def _auto_delete_worker() -> None:
                 chat_id = int(item["chat_id"])
                 message_id = int(item["message_id"])
                 try:
-                    await bot.delete_messages(chat_id, message_id)
+                    # Pyrogram/Pyrofork's plural method is most reliable with an
+                    # explicit list. Do not drop the persistent job unless Telegram
+                    # confirms deletion (or confirms the message is already gone).
+                    delete_result = await bot.delete_messages(chat_id, [message_id])
+                    # Pyrofork returns the number of affected messages (0 when
+                    # Telegram did not delete anything), not a boolean. Treating
+                    # zero as success silently discarded the job in the old worker.
+                    if not delete_result:
+                        try:
+                            still_there = await bot.get_messages(chat_id, message_id)
+                        except Exception as verify_exc:
+                            logger.warning(
+                                "Could not verify message %s after Telegram returned 0; "
+                                "keeping its auto-delete job: %s", message_id, verify_exc
+                            )
+                            continue
+                        if (not still_there or getattr(still_there, "empty", False)
+                                or int(getattr(still_there, "id", 0) or 0) != message_id):
+                            # It was already removed manually or by an earlier attempt.
+                            database.remove_scheduled_message_deletion(chat_id, message_id)
+                            continue
+                        logger.error(
+                            "Telegram returned 0 and message %s still exists in %s; "
+                            "keeping the MongoDB job for retry.", message_id, chat_id
+                        )
+                        continue
                 except FloodWait as wait:
                     delay = max(1, int(getattr(wait, "value", 1) or 1))
                     logger.warning(
@@ -1037,6 +1062,8 @@ async def _auto_delete_worker() -> None:
                     already_gone = any(phrase in error_text for phrase in (
                         "message to delete not found",
                         "message not found",
+                        "message_id_invalid",
+                        "message_id_invalid",
                     ))
                     if already_gone:
                         database.remove_scheduled_message_deletion(chat_id, message_id)
@@ -1338,6 +1365,12 @@ async def start_handler(client: Client, message: Message):
     args = getattr(message, "command", []) or []
     if len(args) > 1:
         param = args[1]
+        try:
+            if hasattr(bot.state_store.database, "record_unique_link_click"):
+                bot.state_store.database.record_unique_link_click(param, user_id)
+        except Exception:
+            # Analytics must never block file access if MongoDB has a transient issue.
+            logger.exception("Could not record unique click for link payload %s", param)
         unjoined = await check_fsub(client, user_id)
         if unjoined:
             fsub_text = bot.state_store.get("fsub_message")
@@ -1572,6 +1605,7 @@ async def admin_panel(client: Client, message: Message):
         [InlineKeyboardButton("📥 Epi Collecting", callback_data="adm_epicollect")],
         [InlineKeyboardButton("🔗 URL Shortener", callback_data="adm_shortener")],
         [InlineKeyboardButton("🗑️ Auto Delete", callback_data="adm_autodel")],
+        [InlineKeyboardButton("📈 Link Click Statistics", callback_data="adm_link_clicks")],
         [InlineKeyboardButton("✨ Extra Features / DB Channels", callback_data="adm_yato")]
     ])
     await message.reply_text(text, reply_markup=kb)
@@ -2471,6 +2505,67 @@ async def callback_router(client: Client, query: CallbackQuery):
             reply_markup=_auto_collection_settings_keyboard(),
         )
 
+    elif data == "adm_link_clicks":
+        ADMIN_PENDING_ACTIONS.pop(user_id, None)
+        ADMIN_PENDING_DATA.pop(user_id, None)
+        await query.answer()
+        try:
+            summary = bot.state_store.database.get_link_click_summary()
+            total = summary.get("total", 0)
+            peak = summary.get("peak_hour")
+            if peak:
+                hour = int(peak.get("_id", 0))
+                tz_ist = timezone(timedelta(hours=5, minutes=30))
+                peak_start = datetime(2026, 1, 1, hour, 0, tzinfo=tz_ist).strftime("%I:%M %p")
+                peak_end = datetime(2026, 1, 1, (hour + 1) % 24, 0, tzinfo=tz_ist).strftime("%I:%M %p")
+                peak_text = f"{peak_start}–{peak_end} IST ({peak.get('unique_clicks', 0)} unique clicks)"
+            else:
+                peak_text = "Not enough click records yet"
+            lines = [
+                "📈 **LINK CLICK STATISTICS**",
+                "",
+                f"• Total unique link clicks: **{total}**",
+                f"• Peak hour (IST): **{peak_text}**",
+                "",
+                "**Most-clicked links**",
+            ]
+            for row in summary.get("by_link", [])[:15]:
+                payload = str(row.get("_id", ""))
+                lines.append(f"• `{payload[:24]}` — **{row.get('unique_clicks', 0)}**")
+            if not summary.get("by_link"):
+                lines.append("No link clicks recorded yet.")
+            recent = summary.get("recent", [])
+            if recent:
+                lines.extend(["", "**Recent first-click records (IST)**"])
+                for record in recent[:8]:
+                    stamp = record.get("clicked_at")
+                    if hasattr(stamp, "astimezone"):
+                        local_stamp = stamp.astimezone(timezone(timedelta(hours=5, minutes=30)))
+                        hour_of_day = local_stamp.hour
+                        session = ("Morning" if 5 <= hour_of_day < 12 else
+                                   "Afternoon" if 12 <= hour_of_day < 17 else
+                                   "Evening" if 17 <= hour_of_day < 21 else "Night")
+                        stamp_text = local_stamp.strftime("%d %b %Y, %I:%M %p") + f" ({session})"
+                    else:
+                        stamp_text = str(stamp or "Time unavailable")
+                    lines.append(
+                        f"• `{str(record.get('payload', ''))[:18]}` — "
+                        f"User `{record.get('user_id', '?')}` — `{stamp_text} IST`"
+                    )
+            lines.extend(["", "Each user is counted once per link. Repeat clicks do not increase counts.",
+                          "All click records are stored permanently in MongoDB."])
+            await query.message.edit_text(
+                "\n".join(lines),
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh", callback_data="adm_link_clicks")],
+                                                   [InlineKeyboardButton("🔙 Admin Panel", callback_data="adm_back")]])
+            )
+        except Exception:
+            logger.exception("Could not load link click statistics")
+            await query.message.edit_text(
+                "⚠️ Could not load link click statistics. Check MongoDB connection.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Admin Panel", callback_data="adm_back")]])
+            )
+
     elif data == "adm_autodel":
         ADMIN_PENDING_ACTIONS.pop(user_id, None)
         ADMIN_PENDING_DATA.pop(user_id, None)
@@ -2666,6 +2761,7 @@ async def callback_router(client: Client, query: CallbackQuery):
             [InlineKeyboardButton("📥 Epi Collecting", callback_data="adm_epicollect")],
             [InlineKeyboardButton("🔗 URL Shortener", callback_data="adm_shortener")],
         [InlineKeyboardButton("🗑️ Auto Delete", callback_data="adm_autodel")],
+        [InlineKeyboardButton("📈 Link Click Statistics", callback_data="adm_link_clicks")],
         [InlineKeyboardButton("✨ Extra Features / DB Channels", callback_data="adm_yato")]
         ])
         await query.message.edit_text(text, reply_markup=kb)

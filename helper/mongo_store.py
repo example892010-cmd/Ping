@@ -38,6 +38,7 @@ class MongoStore:
         self.links = self.db["link_records"]
         self.settings = self.db["app_settings"]
         self.deletions = self.db["scheduled_message_deletions"]
+        self.link_clicks = self.db["link_click_records"]
         self.user_controls = self.db["user_controls"]
         self.db_channels = self.db["db_channels"]
         self._ready = False
@@ -58,6 +59,8 @@ class MongoStore:
         self.settings.create_index([("namespace", ASCENDING), ("key", ASCENDING)], unique=True)
         self.deletions.create_index([("delete_at", ASCENDING)])
         self.deletions.create_index([("chat_id", ASCENDING), ("message_id", ASCENDING)], unique=True)
+        self.link_clicks.create_index([("payload", ASCENDING), ("user_id", ASCENDING)], unique=True)
+        self.link_clicks.create_index([("clicked_at", ASCENDING)])
         self.user_controls.create_index("updated_at")
 
     def load_state(self) -> Optional[tuple[dict[str, Any], int]]:
@@ -117,6 +120,38 @@ class MongoStore:
 
     def get_link(self, payload: str) -> Optional[dict[str, Any]]:
         return self._clean_id(self.links.find_one({"payload": str(payload)}))
+
+    def record_unique_link_click(self, payload: str, user_id: int, clicked_at=None) -> bool:
+        """Record a user's first click for a link; atomic unique-key upsert."""
+        from pymongo.errors import DuplicateKeyError
+        stamp = clicked_at or datetime.now(timezone.utc)
+        try:
+            result = self.link_clicks.update_one(
+                {"payload": str(payload), "user_id": int(user_id)},
+                {"$setOnInsert": {"payload": str(payload), "user_id": int(user_id),
+                                  "clicked_at": stamp}},
+                upsert=True,
+            )
+            return bool(result.upserted_id)
+        except DuplicateKeyError:
+            return False
+
+    def get_link_click_summary(self) -> dict[str, Any]:
+        total = self.link_clicks.count_documents({})
+        by_link = list(self.link_clicks.aggregate([
+            {"$group": {"_id": "$payload", "unique_clicks": {"$sum": 1}}},
+            {"$sort": {"unique_clicks": -1, "_id": 1}},
+            {"$limit": 30},
+        ]))
+        peak = list(self.link_clicks.aggregate([
+            {"$group": {"_id": {"$hour": {"date": "$clicked_at", "timezone": "Asia/Kolkata"}},
+                        "unique_clicks": {"$sum": 1}}},
+            {"$sort": {"unique_clicks": -1, "_id": 1}}, {"$limit": 1},
+        ]))
+        recent = list(self.link_clicks.find({}, {"_id": 0, "payload": 1, "user_id": 1, "clicked_at": 1})
+                      .sort("clicked_at", -1).limit(20))
+        return {"total": int(total), "by_link": by_link,
+                "peak_hour": peak[0] if peak else None, "recent": recent}
 
     def get_app_setting(self, namespace: str, key: str, default: Any = None) -> Any:
         doc = self.settings.find_one({"namespace": str(namespace), "key": str(key)})
