@@ -675,44 +675,35 @@ async def _verify_bot_can_manage_invites(client: Client, channel_id: int):
             )
 
 
-async def _has_live_pending_fsub_request(client: Client, channel_id: int, user_id: int) -> bool:
-    """Return True only while Telegram still lists this user's join request as pending.
+async def _has_recorded_pending_fsub_request(client: Client, channel_id: int, user_id: int) -> bool:
+    """Check the pending-request evidence received from Telegram updates.
 
-    The saved request history is retained for statistics, but it must never act
-    as a permanent access grant. This prevents a user whose request was accepted
-    and who later left the channel from bypassing FSUB on an old file link.
+    Pyrofork's get_chat_join_requests() is an MTProto user-account method, not
+    available to this bot-token client. Bot accounts receive pending requests
+    through on_chat_join_request instead, so the persisted pending state from
+    that Telegram update is the supported verification source.
     """
-    if not hasattr(client, "get_chat_join_requests"):
-        return False
-
     try:
-        pending_iter = client.get_chat_join_requests(int(channel_id))
-        is_pending = False
-        if hasattr(pending_iter, "__aiter__"):
-            async for joiner in pending_iter:
-                user = getattr(joiner, "user", None)
-                if user and int(getattr(user, "id", 0) or 0) == int(user_id):
-                    is_pending = True
-                    break
-        else:
-            for joiner in pending_iter:
-                user = getattr(joiner, "user", None)
-                if user and int(getattr(user, "id", 0) or 0) == int(user_id):
-                    is_pending = True
-                    break
+        stats_by_channel = bot.state_store.get("fsub_stats", {})
+        stats = stats_by_channel.get(str(int(channel_id)), {}) if isinstance(stats_by_channel, dict) else {}
+        pending_ids = {int(value) for value in stats.get("pending", [])}
+        accepted_ids = {int(value) for value in stats.get("accepted", [])}
+        closed_ids = {int(value) for value in stats.get("closed", [])}
 
-        if is_pending:
-            await bot.state_store.record_fsub_pending(channel_id, user_id)
+        # A fresh request after a previous acceptance/withdrawal is pending
+        # again; pending therefore takes precedence over historical accepted.
+        if int(user_id) in pending_ids:
             return True
+        if int(user_id) in accepted_ids or int(user_id) in closed_ids:
+            return False
 
-        # Keep historical request counts, but close the access/pending state.
-        await bot.state_store.record_fsub_rejected_or_withdrawn(channel_id, user_id)
-        return False
-    except Exception as exc:
-        # Fail closed if Telegram cannot confirm that the request is still pending.
-        logger.warning(
-            "Could not verify live FSUB join request (channel=%s, user=%s): %s",
-            channel_id, user_id, exc,
+        # Compatibility for older snapshots that stored request IDs before
+        # pending/accepted/closed statistics were introduced.
+        return bool(bot.state_store.has_fsub_join_request(channel_id, user_id))
+    except Exception:
+        logger.exception(
+            "Could not verify recorded FSUB join request (channel=%s, user=%s)",
+            channel_id, user_id,
         )
         return False
 
@@ -721,8 +712,8 @@ async def check_fsub(client: Client, user_id: int) -> List[Dict]:
     """Return channels the user still needs to satisfy for FSUB.
 
     Membership is checked against Telegram on every link open. For join-request
-    channels, a request is sufficient only while Telegram still lists it as
-    pending; an old accepted/request record never grants permanent access.
+    channels, a recorded Telegram chat_join_request event satisfies FSUB while
+    its state remains pending; accepted/closed history does not grant access.
     """
     # The persisted admin-managed list is authoritative. An empty list means
     # FSUB is disabled.
@@ -744,9 +735,9 @@ async def check_fsub(client: Client, user_id: int) -> List[Dict]:
         try:
             member = await client.get_chat_member(chat_identifier, user_id)
             if not _is_joined_member(member):
-                # A pending join request remains a valid FSUB completion only
-                # while it is actually pending in Telegram right now.
-                if has_saved_request and await _has_live_pending_fsub_request(
+                # A Telegram chat_join_request update is persisted as pending
+                # evidence. It satisfies Join Request FSUB without approving it.
+                if is_request_channel and channel_id and await _has_recorded_pending_fsub_request(
                     client, channel_id, user_id
                 ):
                     continue
@@ -779,12 +770,19 @@ async def check_fsub(client: Client, user_id: int) -> List[Dict]:
                 await bot.state_store.record_fsub_member(channel_id, user_id)
 
         except UserNotParticipant:
-            if has_saved_request and await _has_live_pending_fsub_request(
+            if is_request_channel and channel_id and await _has_recorded_pending_fsub_request(
                 client, channel_id, user_id
             ):
                 continue
             unjoined.append(ch)
         except Exception as exc:
+            # Some Telegram responses surface a pending requester as a generic
+            # non-member/API exception rather than UserNotParticipant. Still
+            # honor a previously recorded pending request before denying access.
+            if is_request_channel and channel_id and await _has_recorded_pending_fsub_request(
+                client, channel_id, user_id
+            ):
+                continue
             logger.warning(
                 "FSUB membership check failed for %s: %s",
                 chat_identifier,
@@ -795,55 +793,32 @@ async def check_fsub(client: Client, user_id: int) -> List[Dict]:
     return unjoined
 
 async def _refresh_fsub_request_stats(client: Client, channel: Dict) -> None:
-    """Reconcile saved requests with Telegram's current pending-request list.
+    """Refresh accepted counts without attempting to approve or list requests.
 
-    A request no longer pending and not a confirmed member is counted as closed
-    (declined or withdrawn); Telegram does not expose which of those occurred.
-    This is read-only: the bot never approves or declines requests.
+    Bot-token clients receive join-request updates but cannot use Pyrofork's
+    user-account get_chat_join_requests() iterator. A pending request remains
+    pending until Telegram later confirms membership; then the normal member
+    update (or a fresh membership check) marks it accepted.
     """
     channel_id = int(channel.get("id") or 0)
-    if not channel_id or not hasattr(client, "get_chat_join_requests"):
+    if not channel_id:
         return
-    try:
-        pending_ids = set()
-        pending_iter = client.get_chat_join_requests(channel_id)
-        if hasattr(pending_iter, "__aiter__"):
-            async for joiner in pending_iter:
-                user = getattr(joiner, "user", None)
-                if user and getattr(user, "id", None):
-                    pending_ids.add(int(user.id))
-        else:
-            for joiner in pending_iter:
-                user = getattr(joiner, "user", None)
-                if user and getattr(user, "id", None):
-                    pending_ids.add(int(user.id))
-    except Exception as exc:
-        logger.warning("Could not refresh pending FSUB requests for %s: %s", channel_id, exc)
-        return
-
     saved_requests = bot.state_store.get("fsub_join_requests", {}).get(str(channel_id), [])
     for requested_user_id in saved_requests:
         requested_user_id = int(requested_user_id)
-        if requested_user_id in pending_ids:
-            await bot.state_store.record_fsub_pending(channel_id, requested_user_id)
-            continue
         try:
             member = await client.get_chat_member(channel_id, requested_user_id)
             if _is_joined_member(member):
                 await bot.state_store.record_fsub_member(
                     channel_id, requested_user_id, accepted=True
                 )
-            else:
-                await bot.state_store.record_fsub_rejected_or_withdrawn(
-                    channel_id, requested_user_id
-                )
         except UserNotParticipant:
-            await bot.state_store.record_fsub_rejected_or_withdrawn(
-                channel_id, requested_user_id
-            )
+            # The bot cannot enumerate pending requests through MTProto. Keep
+            # the recorded Telegram request pending; do not mark it rejected.
+            continue
         except Exception as exc:
             logger.debug(
-                "Could not resolve FSUB request status for channel=%s user=%s: %s",
+                "Could not refresh FSUB request status for channel=%s user=%s: %s",
                 channel_id, requested_user_id, exc
             )
 
@@ -973,6 +948,15 @@ def _schedule_delivered_message_deletion(
     except TypeError:
         database.schedule_message_deletion(chat_id, message_id, deadline)
 
+    # The worker normally starts during bot startup. If it ever stopped
+    # unexpectedly, ensure a newly scheduled delivery can restart it.
+    global AUTO_DELETE_WORKER_TASK
+    if AUTO_DELETE_WORKER_TASK is None or AUTO_DELETE_WORKER_TASK.done():
+        try:
+            AUTO_DELETE_WORKER_TASK = asyncio.create_task(_auto_delete_worker())
+        except RuntimeError:
+            logger.exception("Could not start auto-delete worker from delivery handler")
+
 
 def _auto_delete_duration_label(minutes: int) -> str:
     if minutes % 60 == 0:
@@ -1017,45 +1001,72 @@ async def _finish_delivery_auto_delete(
 
 
 async def _auto_delete_worker() -> None:
-    """Resume persisted deletion jobs after restarts and delete due delivered copies."""
+    """Delete due delivered copies, retaining jobs after transient failures.
+
+    The worker is persistent across restarts because every message deadline is
+    stored in MongoDB/SQLite. A temporary Telegram or database error must not
+    discard a deletion job or permanently stop the worker.
+    """
     database = bot.state_store.database
     while True:
         retrieval_notices = {}
-        while True:
-            due = database.get_due_message_deletions(time.time(), limit=100)
-            if not due:
-                break
+        try:
+            # A page of 1,000 covers large deliveries (including 500+ files)
+            # without an unbounded query or a one-message-per-poll bottleneck.
+            due = database.get_due_message_deletions(time.time(), limit=1000)
             for item in due:
                 chat_id = int(item["chat_id"])
                 message_id = int(item["message_id"])
-                deleted = False
                 try:
                     await bot.delete_messages(chat_id, message_id)
-                    deleted = True
+                except FloodWait as wait:
+                    delay = max(1, int(getattr(wait, "value", 1) or 1))
+                    logger.warning(
+                        "FloodWait while auto-deleting message %s in %s; retrying in %s seconds.",
+                        message_id, chat_id, delay,
+                    )
+                    # Keep this and all remaining jobs in the persistent queue.
+                    await asyncio.sleep(delay)
+                    break
                 except Exception as exc:
-                    # A missing/already-deleted or undeletable user copy must not block the queue.
-                    logger.info("Auto-delete could not delete delivered message %s in %s: %s", message_id, chat_id, exc)
-                finally:
-                    database.remove_scheduled_message_deletion(chat_id, message_id)
+                    error_text = str(exc).lower()
+                    # A user may have deleted the delivered copy manually.
+                    # That job is complete; other failures remain queued and
+                    # are retried on the next worker pass.
+                    already_gone = any(phrase in error_text for phrase in (
+                        "message to delete not found",
+                        "message not found",
+                    ))
+                    if already_gone:
+                        database.remove_scheduled_message_deletion(chat_id, message_id)
+                    else:
+                        logger.warning(
+                            "Auto-delete will retry message %s in %s after an error: %s",
+                            message_id, chat_id, exc,
+                        )
+                    continue
+
+                database.remove_scheduled_message_deletion(chat_id, message_id)
                 retrieval_link = item.get("retrieval_link")
-                if deleted and retrieval_link:
+                if retrieval_link:
                     retrieval_notices[(chat_id, retrieval_link)] = True
 
-            # Keep reading pages until the due queue is drained. A link that
-            # delivered hundreds of files gets one retrieval notice, not one
-            # notice for every deleted file message.
-            if len(due) < 100:
-                break
+            for chat_id, retrieval_link in retrieval_notices:
+                try:
+                    await bot.send_message(
+                        chat_id,
+                        "🗑️ Your previous files were automatically deleted. Use the button to retrieve them again.",
+                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("♻️ Get Files Again", url=retrieval_link)]]),
+                    )
+                except Exception as exc:
+                    logger.info("Could not send auto-delete retrieval notice to %s: %s", chat_id, exc)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Do not let a transient MongoDB/SQLite error kill the background
+            # worker. Scheduled records remain persisted for the next pass.
+            logger.exception("Auto-delete worker cycle failed; scheduled jobs will be retried.")
 
-        for (chat_id, retrieval_link) in retrieval_notices:
-            try:
-                await bot.send_message(
-                    chat_id,
-                    "🗑️ Your previous files were automatically deleted. Use the button to retrieve them again.",
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("♻️ Get Files Again", url=retrieval_link)]]),
-                )
-            except Exception as exc:
-                logger.info("Could not send auto-delete retrieval notice to %s: %s", chat_id, exc)
         await asyncio.sleep(10)
 
 
