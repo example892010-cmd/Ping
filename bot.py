@@ -3,6 +3,7 @@ import logging
 import re
 import time
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import Dict, List, Optional, Iterable
 from urllib.parse import urlparse
 from pyrogram import Client, filters
@@ -710,18 +711,18 @@ async def _has_recorded_pending_fsub_request(client: Client, channel_id: int, us
 
 
 async def check_fsub(client: Client, user_id: int) -> List[Dict]:
-    """Return channels the user still needs to satisfy for FSUB.
+    """Check every FSUB channel concurrently without weakening verification.
 
-    Membership is checked against Telegram on every link open. For join-request
-    channels, a recorded Telegram chat_join_request event satisfies FSUB while
-    its state remains pending; accepted/closed history does not grant access.
+    The old implementation awaited each channel membership request serially.
+    With four or more required channels, this added one network round trip per
+    channel to every Try Again click. Parallel checks reduce this to roughly
+    the slowest single request while still failing closed on API errors.
     """
-    # The persisted admin-managed list is authoritative. An empty list means
-    # FSUB is disabled.
-    fsub_channels = bot.state_store.get_fsub_channels()
-    unjoined = []
+    fsub_channels = list(bot.state_store.get_fsub_channels())
+    if len(fsub_channels) == 0:
+        return []
 
-    for ch in fsub_channels:
+    async def inspect_channel(ch: Dict):
         chat_identifier = ch.get("id") or ch.get("username")
         channel_id = int(ch.get("id") or 0)
         is_request_channel = bool(
@@ -732,16 +733,13 @@ async def check_fsub(client: Client, user_id: int) -> List[Dict]:
             and channel_id
             and bot.state_store.has_fsub_join_request(channel_id, user_id)
         )
-
         try:
             member = await client.get_chat_member(chat_identifier, user_id)
             if not _is_joined_member(member):
-                # A Telegram chat_join_request update is persisted as pending
-                # evidence. It satisfies Join Request FSUB without approving it.
                 if is_request_channel and channel_id and await _has_recorded_pending_fsub_request(
                     client, channel_id, user_id
                 ):
-                    continue
+                    return None, None
 
                 waiting = dict(ch)
                 timer_minutes = int(waiting.get("timer_minutes") or 0)
@@ -755,42 +753,38 @@ async def check_fsub(client: Client, user_id: int) -> List[Dict]:
                         fresh_invite = await client.create_chat_invite_link(**invite_kwargs)
                         waiting["runtime_link"] = fresh_invite.invite_link
                     except Exception as exc:
-                        # Never fall back to a permanent/public invite when the
-                        # admin explicitly configured per-user expiry.
                         waiting["invite_unavailable"] = True
                         logger.warning("Could not create timed FSUB invite for channel %s: %s", channel_id, exc)
-                unjoined.append(waiting)
-            elif has_saved_request:
-                # An accepted request is membership only while Telegram confirms
-                # the user is still in the channel. Mark it accepted to clear its
-                # pending state for any future re-check after leaving.
-                await bot.state_store.record_fsub_member(
-                    channel_id, user_id, accepted=True
-                )
-            elif channel_id and not is_request_channel:
-                await bot.state_store.record_fsub_member(channel_id, user_id)
+                return waiting, None
+
+            if has_saved_request:
+                return None, (channel_id, True)
+            if channel_id and not is_request_channel:
+                return None, (channel_id, False)
+            return None, None
 
         except UserNotParticipant:
             if is_request_channel and channel_id and await _has_recorded_pending_fsub_request(
                 client, channel_id, user_id
             ):
-                continue
-            unjoined.append(ch)
+                return None, None
+            return dict(ch), None
         except Exception as exc:
-            # Some Telegram responses surface a pending requester as a generic
-            # non-member/API exception rather than UserNotParticipant. Still
-            # honor a previously recorded pending request before denying access.
             if is_request_channel and channel_id and await _has_recorded_pending_fsub_request(
                 client, channel_id, user_id
             ):
-                continue
-            logger.warning(
-                "FSUB membership check failed for %s: %s",
-                chat_identifier,
-                exc,
-            )
-            unjoined.append(ch)
+                return None, None
+            logger.warning("FSUB membership check failed for %s: %s", chat_identifier, exc)
+            return dict(ch), None
 
+    results = await asyncio.gather(*(inspect_channel(channel) for channel in fsub_channels))
+    unjoined = []
+    for ch, record_action in results:
+        if ch is not None:
+            unjoined.append(ch)
+        if record_action:
+            channel_id, accepted = record_action
+            await bot.state_store.record_fsub_member(channel_id, user_id, accepted=accepted)
     return unjoined
 
 async def _refresh_fsub_request_stats(client: Client, channel: Dict) -> None:
@@ -1002,84 +996,94 @@ async def _finish_delivery_auto_delete(
 
 
 async def _auto_delete_worker() -> None:
-    """Delete due delivered copies, retaining jobs after transient failures.
+    """Delete due user-delivered messages and verify Telegram removed them.
 
-    The worker is persistent across restarts because every message deadline is
-    stored in MongoDB/SQLite. A temporary Telegram or database error must not
-    discard a deletion job or permanently stop the worker.
+    Jobs are only removed after a follow-up read confirms the message is gone.
+    Telegram/API/database failures keep the job in MongoDB and schedule a
+    bounded retry. Archive-channel messages are never queued by this worker.
     """
     database = bot.state_store.database
     while True:
         retrieval_notices = {}
         try:
-            # A page of 1,000 covers large deliveries (including 500+ files)
-            # without an unbounded query or a one-message-per-poll bottleneck.
             due = database.get_due_message_deletions(time.time(), limit=1000)
+            grouped = {}
             for item in due:
-                chat_id = int(item["chat_id"])
-                message_id = int(item["message_id"])
-                try:
-                    # Pyrogram/Pyrofork's plural method is most reliable with an
-                    # explicit list. Do not drop the persistent job unless Telegram
-                    # confirms deletion (or confirms the message is already gone).
-                    delete_result = await bot.delete_messages(chat_id, [message_id])
-                    # Pyrofork returns the number of affected messages (0 when
-                    # Telegram did not delete anything), not a boolean. Treating
-                    # zero as success silently discarded the job in the old worker.
-                    if not delete_result:
-                        try:
-                            still_there = await bot.get_messages(chat_id, message_id)
-                        except Exception as verify_exc:
+                grouped.setdefault(int(item["chat_id"]), []).append(item)
+
+            for chat_id, chat_items in grouped.items():
+                for offset in range(0, len(chat_items), 100):
+                    chunk = chat_items[offset:offset + 100]
+                    message_ids = [int(item["message_id"]) for item in chunk]
+                    try:
+                        # Telegram accepts batches of message IDs; this is
+                        # faster and more reliable for large deliveries.
+                        await bot.delete_messages(chat_id, message_ids)
+                    except FloodWait as wait:
+                        delay = max(5, int(getattr(wait, "value", 1) or 1))
+                        logger.warning(
+                            "FloodWait while deleting %s messages in %s; retry in %s seconds.",
+                            len(message_ids), chat_id, delay,
+                        )
+                        for item in chunk:
+                            database.retry_scheduled_message_deletion(
+                                chat_id, int(item["message_id"]), delay, "Telegram FloodWait"
+                            )
+                        continue
+                    except Exception as exc:
+                        # The API may have partially completed the batch. Verify
+                        # each ID below before deciding whether it needs retry.
+                        logger.warning(
+                            "Bulk auto-delete request failed for chat %s (%s messages): %s",
+                            chat_id, len(message_ids), exc,
+                        )
+
+                    try:
+                        remaining = await bot.get_messages(chat_id, message_ids)
+                        if not isinstance(remaining, (list, tuple)):
+                            remaining = [remaining]
+                        remaining_ids = {
+                            int(getattr(msg, "id", 0) or 0)
+                            for msg in remaining
+                            if msg and not getattr(msg, "empty", False)
+                        }
+                    except Exception as exc:
+                        logger.warning(
+                            "Could not verify auto-delete for chat %s; retaining %s jobs: %s",
+                            chat_id, len(chunk), exc,
+                        )
+                        for item in chunk:
+                            database.retry_scheduled_message_deletion(
+                                chat_id, int(item["message_id"]), 30, str(exc)
+                            )
+                        continue
+
+                    for item in chunk:
+                        message_id = int(item["message_id"])
+                        if message_id in remaining_ids:
+                            # Telegram returned normally but the message still
+                            # exists. Keep it queued instead of silently losing it.
+                            retry_count = int(item.get("retry_count", 0) or 0)
+                            delay = min(300, 10 * (2 ** min(retry_count, 5)))
+                            database.retry_scheduled_message_deletion(
+                                chat_id, message_id, delay,
+                                "Telegram returned but message still exists after deletion",
+                            )
                             logger.warning(
-                                "Could not verify message %s after Telegram returned 0; "
-                                "keeping its auto-delete job: %s", message_id, verify_exc
+                                "Auto-delete verification failed; message %s in %s remains queued.",
+                                message_id, chat_id,
                             )
                             continue
-                        if (not still_there or getattr(still_there, "empty", False)
-                                or int(getattr(still_there, "id", 0) or 0) != message_id):
-                            # It was already removed manually or by an earlier attempt.
-                            database.remove_scheduled_message_deletion(chat_id, message_id)
-                            continue
-                        logger.error(
-                            "Telegram returned 0 and message %s still exists in %s; "
-                            "keeping the MongoDB job for retry.", message_id, chat_id
-                        )
-                        continue
-                except FloodWait as wait:
-                    delay = max(1, int(getattr(wait, "value", 1) or 1))
-                    logger.warning(
-                        "FloodWait while auto-deleting message %s in %s; retrying in %s seconds.",
-                        message_id, chat_id, delay,
-                    )
-                    # Keep this and all remaining jobs in the persistent queue.
-                    await asyncio.sleep(delay)
-                    break
-                except Exception as exc:
-                    error_text = str(exc).lower()
-                    # A user may have deleted the delivered copy manually.
-                    # That job is complete; other failures remain queued and
-                    # are retried on the next worker pass.
-                    already_gone = any(phrase in error_text for phrase in (
-                        "message to delete not found",
-                        "message not found",
-                        "message_id_invalid",
-                        "message_id_invalid",
-                    ))
-                    if already_gone:
-                        database.remove_scheduled_message_deletion(chat_id, message_id)
-                    else:
-                        logger.warning(
-                            "Auto-delete will retry message %s in %s after an error: %s",
-                            message_id, chat_id, exc,
-                        )
-                    continue
 
-                database.remove_scheduled_message_deletion(chat_id, message_id)
-                retrieval_link = item.get("retrieval_link")
-                if retrieval_link:
-                    retrieval_notices[(chat_id, retrieval_link)] = True
+                        database.remove_scheduled_message_deletion(chat_id, message_id)
+                        retrieval_link = item.get("retrieval_link")
+                        if retrieval_link:
+                            retrieval_notices[(chat_id, retrieval_link)] = True
 
             for chat_id, retrieval_link in retrieval_notices:
+                has_pending = getattr(database, "has_pending_deletions_for_link", None)
+                if callable(has_pending) and has_pending(chat_id, retrieval_link):
+                    continue
                 try:
                     await bot.send_message(
                         chat_id,
@@ -1091,11 +1095,9 @@ async def _auto_delete_worker() -> None:
         except asyncio.CancelledError:
             raise
         except Exception:
-            # Do not let a transient MongoDB/SQLite error kill the background
-            # worker. Scheduled records remain persisted for the next pass.
-            logger.exception("Auto-delete worker cycle failed; scheduled jobs will be retried.")
+            logger.exception("Auto-delete worker cycle failed; scheduled jobs remain persisted for retry.")
 
-        await asyncio.sleep(10)
+        await asyncio.sleep(5)
 
 
 def _auto_delete_panel_text() -> str:
@@ -1352,6 +1354,40 @@ async def _reply_welcome(message: Message, first_name: str = "there"):
     )
 
 
+def _normalise_click_payload(param: str) -> str:
+    """Unwrap supported short-link wrappers before recording a click."""
+    value = str(param or "")
+    if value.startswith("yu3elk") and value.endswith("7") and len(value) > 7:
+        return value[6:-1]
+    try:
+        original, verified = unwrap_shortener_start_param(value, str(bot.settings.bot_token))
+        if verified:
+            return original
+    except Exception:
+        logger.debug("Could not unwrap link-click payload", exc_info=True)
+    return value
+
+
+def _record_link_click(param: str, user) -> None:
+    """Record one first-click event per link and Telegram user in MongoDB."""
+    database = bot.state_store.database
+    recorder = getattr(database, "record_unique_link_click", None)
+    if not callable(recorder):
+        return
+    payload = _normalise_click_payload(param)
+    try:
+        recorder(
+            payload,
+            int(user.id),
+            username=getattr(user, "username", "") or "",
+            first_name=getattr(user, "first_name", "") or "",
+            last_name=getattr(user, "last_name", "") or "",
+        )
+    except Exception:
+        # Analytics must never prevent a valid file link from opening.
+        logger.exception("Could not record unique click for link payload %s", payload[:32])
+
+
 async def start_handler(client: Client, message: Message):
     user_id = message.from_user.id
     await bot.state_store.record_user(
@@ -1365,12 +1401,7 @@ async def start_handler(client: Client, message: Message):
     args = getattr(message, "command", []) or []
     if len(args) > 1:
         param = args[1]
-        try:
-            if hasattr(bot.state_store.database, "record_unique_link_click"):
-                bot.state_store.database.record_unique_link_click(param, user_id)
-        except Exception:
-            # Analytics must never block file access if MongoDB has a transient issue.
-            logger.exception("Could not record unique click for link payload %s", param)
+        _record_link_click(param, message.from_user)
         unjoined = await check_fsub(client, user_id)
         if unjoined:
             fsub_text = bot.state_store.get("fsub_message")
@@ -1605,7 +1636,8 @@ async def admin_panel(client: Client, message: Message):
         [InlineKeyboardButton("📥 Epi Collecting", callback_data="adm_epicollect")],
         [InlineKeyboardButton("🔗 URL Shortener", callback_data="adm_shortener")],
         [InlineKeyboardButton("🗑️ Auto Delete", callback_data="adm_autodel")],
-        [InlineKeyboardButton("📈 Link Click Statistics", callback_data="adm_link_clicks")],
+        [InlineKeyboardButton("📈 Link Clicks", callback_data="adm_linkstats"),
+         InlineKeyboardButton("⏰ Peak Click Time", callback_data="adm_linkstats_peak")],
         [InlineKeyboardButton("✨ Extra Features / DB Channels", callback_data="adm_yato")]
     ])
     await message.reply_text(text, reply_markup=kb)
@@ -2284,6 +2316,80 @@ async def incoming_private_messages(client: Client, message: Message):
     )
 
 
+def _format_click_time(value) -> str:
+    if not value:
+        return "Unknown"
+    try:
+        if isinstance(value, (int, float)):
+            moment = datetime.fromtimestamp(float(value), timezone.utc)
+        else:
+            moment = value
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+        local_time = moment.astimezone(ZoneInfo("Asia/Kolkata"))
+        hour = local_time.hour
+        period = "Morning" if 5 <= hour < 12 else "Afternoon" if 12 <= hour < 17 else "Evening" if 17 <= hour < 21 else "Night"
+        return f"{local_time.strftime('%d %b %Y')} · {local_time.strftime('%I:%M %p')} · {period}"
+    except Exception:
+        return "Unknown"
+
+
+def _link_click_panel_text() -> str:
+    database = bot.state_store.database
+    total = database.get_total_unique_link_clicks()
+    summaries = database.get_link_click_summaries(limit=10)
+    lines = [f"📈 **UNIQUE LINK CLICK STATISTICS**\n\nTotal unique link clicks: **{total}**\n"]
+    if not summaries:
+        lines.append("No generated-link clicks have been recorded yet.")
+    else:
+        for index, item in enumerate(summaries, start=1):
+            payload = str(item.get("payload", ""))
+            clicks = int(item.get("unique_clicks", 0))
+            lines.append(
+                f"{index}. **{item.get('link_type', 'Generated link')}** — **{clicks}** unique clicks\n"
+                f"   First: {_format_click_time(item.get('first_clicked_at'))}\n"
+                f"   Link: `https://t.me/{bot.username}?start={payload}`"
+            )
+    lines.append("\nRepeated clicks by the same user on the same link are not counted.")
+    return "\n\n".join(lines)
+
+
+def _link_click_panel_keyboard():
+    rows = []
+    for item in bot.state_store.database.get_link_click_summaries(limit=10):
+        payload = str(item.get("payload", ""))
+        if payload and len(("adm_lc_" + payload).encode("utf-8")) <= 64:
+            rows.append([InlineKeyboardButton(
+                f"👥 {int(item.get('unique_clicks', 0))} · {payload[:32]}",
+                callback_data="adm_lc_" + payload,
+            )])
+    rows.append([InlineKeyboardButton("⏰ Peak Click Time", callback_data="adm_linkstats_peak")])
+    rows.append([InlineKeyboardButton("🔙 Admin Panel", callback_data="adm_back")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _peak_click_panel_text() -> str:
+    stats = bot.state_store.database.get_link_click_peak_stats()
+    labels = {1: "Sunday", 2: "Monday", 3: "Tuesday", 4: "Wednesday", 5: "Thursday", 6: "Friday", 7: "Saturday"}
+    hours = stats.get("hours", [])
+    periods = stats.get("periods", [])
+    days = stats.get("days", [])
+    if not hours:
+        return "⏰ **PEAK CLICK TIME**\n\nNo click history is available yet."
+    best_hour = hours[0]
+    hour = int(best_hour.get("_id", 0))
+    hour_label = f"{hour % 12 or 12}:00 {'AM' if hour < 12 else 'PM'} – {(hour + 1) % 12 or 12}:00 {'AM' if (hour + 1) % 24 < 12 else 'PM'}"
+    period_lines = [f"• {item.get('_id')}: **{int(item.get('clicks', 0))}**" for item in periods]
+    day_lines = [f"• {labels.get(int(item.get('_id', 0)), 'Unknown')}: **{int(item.get('clicks', 0))}**" for item in days]
+    return (
+        "⏰ **PEAK CLICK TIME (IST)**\n\n"
+        f"🔥 Best hour: **{hour_label}**\n"
+        f"Unique clicks: **{int(best_hour.get('clicks', 0))}**\n\n"
+        "**By time of day**\n" + ("\n".join(period_lines) or "No data") +
+        "\n\n**By day of week**\n" + ("\n".join(day_lines) or "No data")
+    )
+
+
 # ------------------- CALLBACK QUERY HANDLERS ------------------- #
 
 @bot.on_callback_query()
@@ -2505,66 +2611,40 @@ async def callback_router(client: Client, query: CallbackQuery):
             reply_markup=_auto_collection_settings_keyboard(),
         )
 
-    elif data == "adm_link_clicks":
+    elif data == "adm_linkstats":
         ADMIN_PENDING_ACTIONS.pop(user_id, None)
         ADMIN_PENDING_DATA.pop(user_id, None)
         await query.answer()
-        try:
-            summary = bot.state_store.database.get_link_click_summary()
-            total = summary.get("total", 0)
-            peak = summary.get("peak_hour")
-            if peak:
-                hour = int(peak.get("_id", 0))
-                tz_ist = timezone(timedelta(hours=5, minutes=30))
-                peak_start = datetime(2026, 1, 1, hour, 0, tzinfo=tz_ist).strftime("%I:%M %p")
-                peak_end = datetime(2026, 1, 1, (hour + 1) % 24, 0, tzinfo=tz_ist).strftime("%I:%M %p")
-                peak_text = f"{peak_start}–{peak_end} IST ({peak.get('unique_clicks', 0)} unique clicks)"
-            else:
-                peak_text = "Not enough click records yet"
-            lines = [
-                "📈 **LINK CLICK STATISTICS**",
-                "",
-                f"• Total unique link clicks: **{total}**",
-                f"• Peak hour (IST): **{peak_text}**",
-                "",
-                "**Most-clicked links**",
-            ]
-            for row in summary.get("by_link", [])[:15]:
-                payload = str(row.get("_id", ""))
-                lines.append(f"• `{payload[:24]}` — **{row.get('unique_clicks', 0)}**")
-            if not summary.get("by_link"):
-                lines.append("No link clicks recorded yet.")
-            recent = summary.get("recent", [])
-            if recent:
-                lines.extend(["", "**Recent first-click records (IST)**"])
-                for record in recent[:8]:
-                    stamp = record.get("clicked_at")
-                    if hasattr(stamp, "astimezone"):
-                        local_stamp = stamp.astimezone(timezone(timedelta(hours=5, minutes=30)))
-                        hour_of_day = local_stamp.hour
-                        session = ("Morning" if 5 <= hour_of_day < 12 else
-                                   "Afternoon" if 12 <= hour_of_day < 17 else
-                                   "Evening" if 17 <= hour_of_day < 21 else "Night")
-                        stamp_text = local_stamp.strftime("%d %b %Y, %I:%M %p") + f" ({session})"
-                    else:
-                        stamp_text = str(stamp or "Time unavailable")
-                    lines.append(
-                        f"• `{str(record.get('payload', ''))[:18]}` — "
-                        f"User `{record.get('user_id', '?')}` — `{stamp_text} IST`"
-                    )
-            lines.extend(["", "Each user is counted once per link. Repeat clicks do not increase counts.",
-                          "All click records are stored permanently in MongoDB."])
-            await query.message.edit_text(
-                "\n".join(lines),
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh", callback_data="adm_link_clicks")],
-                                                   [InlineKeyboardButton("🔙 Admin Panel", callback_data="adm_back")]])
-            )
-        except Exception:
-            logger.exception("Could not load link click statistics")
-            await query.message.edit_text(
-                "⚠️ Could not load link click statistics. Check MongoDB connection.",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Admin Panel", callback_data="adm_back")]])
-            )
+        await query.message.edit_text(
+            _link_click_panel_text(), reply_markup=_link_click_panel_keyboard(),
+            disable_web_page_preview=True,
+        )
+
+    elif data == "adm_linkstats_peak":
+        await query.answer()
+        await query.message.edit_text(
+            _peak_click_panel_text(),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 Refresh", callback_data="adm_linkstats_peak")],
+                [InlineKeyboardButton("🔙 Link Clicks", callback_data="adm_linkstats")],
+            ]),
+        )
+
+    elif data.startswith("adm_lc_"):
+        payload = data[len("adm_lc_"):]
+        records = bot.state_store.database.get_link_click_users(payload, limit=50)
+        unique_count = bot.state_store.database.get_link_click_count(payload)
+        lines = [f"👥 **UNIQUE USERS FOR LINK**\n\nLink: `https://t.me/{bot.username}?start={payload}`\nUnique clicks: **{unique_count}**\n"]
+        for index, item in enumerate(records, start=1):
+            name = " ".join(part for part in [item.get("first_name", ""), item.get("last_name", "")] if part).strip() or "Name unavailable"
+            username = f" (@{item['username']})" if item.get("username") else ""
+            lines.append(f"{index}. {name}{username} · ID `{item.get('user_id')}`\n   {_format_click_time(item.get('first_clicked_at'))}")
+        await query.answer()
+        await query.message.edit_text(
+            "\n\n".join(lines),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Link Clicks", callback_data="adm_linkstats")]]),
+            disable_web_page_preview=True,
+        )
 
     elif data == "adm_autodel":
         ADMIN_PENDING_ACTIONS.pop(user_id, None)
@@ -2761,7 +2841,8 @@ async def callback_router(client: Client, query: CallbackQuery):
             [InlineKeyboardButton("📥 Epi Collecting", callback_data="adm_epicollect")],
             [InlineKeyboardButton("🔗 URL Shortener", callback_data="adm_shortener")],
         [InlineKeyboardButton("🗑️ Auto Delete", callback_data="adm_autodel")],
-        [InlineKeyboardButton("📈 Link Click Statistics", callback_data="adm_link_clicks")],
+        [InlineKeyboardButton("📈 Link Clicks", callback_data="adm_linkstats"),
+         InlineKeyboardButton("⏰ Peak Click Time", callback_data="adm_linkstats_peak")],
         [InlineKeyboardButton("✨ Extra Features / DB Channels", callback_data="adm_yato")]
         ])
         await query.message.edit_text(text, reply_markup=kb)
@@ -2770,10 +2851,11 @@ async def callback_router(client: Client, query: CallbackQuery):
         ADMIN_PENDING_ACTIONS.pop(user_id, None)
         ADMIN_PENDING_DATA.pop(user_id, None)
         await query.answer()
+        # Render immediately. Refreshing every historical join-request user
+        # serially here made the Admin button appear unresponsive on busy bots.
+        # Current membership/request state is refreshed by normal FSUB checks
+        # and Telegram join-request/member updates instead.
         channels = bot.state_store.get_fsub_channels()
-        for configured_channel in channels:
-            if configured_channel.get("join_request") or configured_channel.get("type") == "join_request":
-                await _refresh_fsub_request_stats(client, configured_channel)
         channel_lines = []
         for index, channel in enumerate(channels, start=1):
             channel_id = int(channel.get("id") or 0)
