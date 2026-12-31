@@ -270,39 +270,12 @@ async def deliver_archived_messages(
     for offset in range(0, len(ids), 100):
         chunk = ids[offset:offset + 100]
 
-        # Fetch source messages together instead of one get_messages RPC per file.
-        try:
-            fetched = await client.get_messages(
-                chat_id=archive_channel_id, message_ids=chunk
-            )
-        except TypeError:
-            fetched = await client.get_messages(archive_channel_id, chunk)
-        except Exception as exc:
-            logger.warning("Bulk archive lookup failed; using safe sequential delivery: %s", exc)
-            delivered_count, failed_count = await sequential(chunk)
-            total_delivered += delivered_count
-            total_failed += failed_count
-            continue
-
-        if not isinstance(fetched, (list, tuple)):
-            fetched = [fetched]
-        available = {}
-        source_has_markup = False
-        for archived in fetched:
-            if not archived or getattr(archived, "empty", False):
-                continue
-            archived_id = int(getattr(archived, "id", 0) or 0)
-            if archived_id > 0:
-                available[archived_id] = archived
-                source_has_markup = source_has_markup or bool(
-                    getattr(archived, "reply_markup", None)
-                )
-
-        valid_ids = [message_id for message_id in chunk if message_id in available]
-        total_failed += len(chunk) - len(valid_ids)
-        if not valid_ids:
-            continue
-
+        # Forward the explicit IDs directly. The previous implementation first
+        # fetched every source message only to inspect its keyboard, adding a
+        # full Telegram round trip before every delivery. Telegram forwarding
+        # already preserves the source keyboard when no replacement is set.
+        # If a custom delivery keyboard is configured, it is applied below.
+        valid_ids = chunk
         sent_result = None
         for attempt in range(MAX_TELEGRAM_RETRIES):
             try:
@@ -365,7 +338,7 @@ async def deliver_archived_messages(
         # Keep the same button behavior as the old copy path. Forwarding can
         # retain an archive keyboard, so explicitly replace/remove it when
         # either a delivery button is configured or an archive keyboard exists.
-        if reply_markup is not None or source_has_markup:
+        if reply_markup is not None:
             semaphore = asyncio.Semaphore(8)
 
             async def apply_markup(delivered):

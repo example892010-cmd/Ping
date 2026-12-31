@@ -38,7 +38,7 @@ class MongoStore:
         self.links = self.db["link_records"]
         self.settings = self.db["app_settings"]
         self.deletions = self.db["scheduled_message_deletions"]
-        self.link_clicks = self.db["link_click_records"]
+        self.link_clicks = self.db["link_clicks"]
         self.user_controls = self.db["user_controls"]
         self.db_channels = self.db["db_channels"]
         self._ready = False
@@ -59,8 +59,10 @@ class MongoStore:
         self.settings.create_index([("namespace", ASCENDING), ("key", ASCENDING)], unique=True)
         self.deletions.create_index([("delete_at", ASCENDING)])
         self.deletions.create_index([("chat_id", ASCENDING), ("message_id", ASCENDING)], unique=True)
+        # One first-click record per Telegram user per generated link. This
+        # compound unique index makes simultaneous/repeated clicks idempotent.
         self.link_clicks.create_index([("payload", ASCENDING), ("user_id", ASCENDING)], unique=True)
-        self.link_clicks.create_index([("clicked_at", ASCENDING)])
+        self.link_clicks.create_index([("first_clicked_at", ASCENDING)])
         self.user_controls.create_index("updated_at")
 
     def load_state(self) -> Optional[tuple[dict[str, Any], int]]:
@@ -121,38 +123,6 @@ class MongoStore:
     def get_link(self, payload: str) -> Optional[dict[str, Any]]:
         return self._clean_id(self.links.find_one({"payload": str(payload)}))
 
-    def record_unique_link_click(self, payload: str, user_id: int, clicked_at=None) -> bool:
-        """Record a user's first click for a link; atomic unique-key upsert."""
-        from pymongo.errors import DuplicateKeyError
-        stamp = clicked_at or datetime.now(timezone.utc)
-        try:
-            result = self.link_clicks.update_one(
-                {"payload": str(payload), "user_id": int(user_id)},
-                {"$setOnInsert": {"payload": str(payload), "user_id": int(user_id),
-                                  "clicked_at": stamp}},
-                upsert=True,
-            )
-            return bool(result.upserted_id)
-        except DuplicateKeyError:
-            return False
-
-    def get_link_click_summary(self) -> dict[str, Any]:
-        total = self.link_clicks.count_documents({})
-        by_link = list(self.link_clicks.aggregate([
-            {"$group": {"_id": "$payload", "unique_clicks": {"$sum": 1}}},
-            {"$sort": {"unique_clicks": -1, "_id": 1}},
-            {"$limit": 30},
-        ]))
-        peak = list(self.link_clicks.aggregate([
-            {"$group": {"_id": {"$hour": {"date": "$clicked_at", "timezone": "Asia/Kolkata"}},
-                        "unique_clicks": {"$sum": 1}}},
-            {"$sort": {"unique_clicks": -1, "_id": 1}}, {"$limit": 1},
-        ]))
-        recent = list(self.link_clicks.find({}, {"_id": 0, "payload": 1, "user_id": 1, "clicked_at": 1})
-                      .sort("clicked_at", -1).limit(20))
-        return {"total": int(total), "by_link": by_link,
-                "peak_hour": peak[0] if peak else None, "recent": recent}
-
     def get_app_setting(self, namespace: str, key: str, default: Any = None) -> Any:
         doc = self.settings.find_one({"namespace": str(namespace), "key": str(key)})
         if not doc:
@@ -181,7 +151,8 @@ class MongoStore:
         self.deletions.update_one(
             {"chat_id": int(chat_id), "message_id": int(message_id)},
             {"$set": {"delete_at": float(delete_at), "retrieval_link": retrieval_link,
-                      "created_at": datetime.now(timezone.utc)}},
+                      "created_at": datetime.now(timezone.utc), "retry_count": 0,
+                      "last_error": None}},
             upsert=True,
         )
 
@@ -191,6 +162,116 @@ class MongoStore:
 
     def remove_scheduled_message_deletion(self, chat_id: int, message_id: int) -> None:
         self.deletions.delete_one({"chat_id": int(chat_id), "message_id": int(message_id)})
+
+    def retry_scheduled_message_deletion(self, chat_id: int, message_id: int,
+                                         delay_seconds: float, error: str = "") -> None:
+        """Keep a failed deletion durable and move its next retry into the future."""
+        self.deletions.update_one(
+            {"chat_id": int(chat_id), "message_id": int(message_id)},
+            {"$set": {
+                "delete_at": datetime.now(timezone.utc).timestamp() + max(5.0, float(delay_seconds)),
+                "last_error": str(error or "Telegram deletion not confirmed")[:500],
+                "last_retry_at": datetime.now(timezone.utc),
+            }, "$inc": {"retry_count": 1}},
+        )
+
+    def has_pending_deletions_for_link(self, chat_id: int, retrieval_link: str) -> bool:
+        return self.deletions.count_documents({
+            "chat_id": int(chat_id), "retrieval_link": str(retrieval_link)
+        }) > 0
+
+    def record_unique_link_click(self, payload: str, user_id: int, *,
+                                 username: str = "", first_name: str = "",
+                                 last_name: str = "") -> bool:
+        """Store only the first click by a user on a particular generated link."""
+        payload = str(payload or "").strip()
+        user_id = int(user_id)
+        if not payload or user_id <= 0:
+            return False
+        now = datetime.now(timezone.utc)
+        try:
+            result = self.link_clicks.update_one(
+                {"payload": payload, "user_id": user_id},
+                {"$setOnInsert": {
+                    "payload": payload,
+                    "user_id": user_id,
+                    "username": str(username or "").lstrip("@")[:64],
+                    "first_name": str(first_name or "")[:128],
+                    "last_name": str(last_name or "")[:128],
+                    "first_clicked_at": now,
+                }},
+                upsert=True,
+            )
+            return result.upserted_id is not None
+        except DuplicateKeyError:
+            # Another simultaneous request inserted the same (link, user) pair.
+            return False
+
+    def get_total_unique_link_clicks(self) -> int:
+        return int(self.link_clicks.count_documents({}))
+
+    def get_link_click_summaries(self, limit: int = 25) -> list[dict[str, Any]]:
+        pipeline = [
+            {"$group": {
+                "_id": "$payload",
+                "unique_clicks": {"$sum": 1},
+                "first_clicked_at": {"$min": "$first_clicked_at"},
+                "last_clicked_at": {"$max": "$first_clicked_at"},
+            }},
+            {"$sort": {"unique_clicks": -1, "last_clicked_at": -1}},
+            {"$limit": max(1, min(100, int(limit)))},
+        ]
+        results = []
+        for item in self.link_clicks.aggregate(pipeline):
+            payload = str(item.get("_id") or "")
+            link = self.links.find_one({"payload": payload}, {
+                "link_type": 1, "archive_message_id": 1, "archive_chat_id": 1
+            }) or {}
+            results.append({
+                "payload": payload,
+                "unique_clicks": int(item.get("unique_clicks", 0)),
+                "first_clicked_at": item.get("first_clicked_at"),
+                "last_clicked_at": item.get("last_clicked_at"),
+                "link_type": link.get("link_type", "generated link"),
+                "archive_message_id": link.get("archive_message_id"),
+                "archive_chat_id": link.get("archive_chat_id"),
+            })
+        return results
+
+    def get_link_click_count(self, payload: str) -> int:
+        return int(self.link_clicks.count_documents({"payload": str(payload)}))
+
+    def get_link_click_users(self, payload: str, limit: int = 50) -> list[dict[str, Any]]:
+        cursor = self.link_clicks.find(
+            {"payload": str(payload)},
+            {"user_id": 1, "username": 1, "first_name": 1, "last_name": 1,
+             "first_clicked_at": 1},
+        ).sort("first_clicked_at", ASCENDING).limit(max(1, min(100, int(limit))))
+        return [self._clean_id(doc) for doc in cursor]
+
+    def get_link_click_peak_stats(self) -> dict[str, list[dict[str, Any]]]:
+        timezone_name = "Asia/Kolkata"
+        hour_expr = {"$hour": {"date": "$first_clicked_at", "timezone": timezone_name}}
+        day_expr = {"$dayOfWeek": {"date": "$first_clicked_at", "timezone": timezone_name}}
+        period_expr = {"$switch": {
+            "branches": [
+                {"case": {"$and": [{"$gte": [hour_expr, 5]}, {"$lt": [hour_expr, 12]}]}, "then": "Morning"},
+                {"case": {"$and": [{"$gte": [hour_expr, 12]}, {"$lt": [hour_expr, 17]}]}, "then": "Afternoon"},
+                {"case": {"$and": [{"$gte": [hour_expr, 17]}, {"$lt": [hour_expr, 21]}]}, "then": "Evening"},
+            ],
+            "default": "Night",
+        }}
+        def grouped(key_expr):
+            return list(self.link_clicks.aggregate([
+                {"$project": {"bucket": key_expr}},
+                {"$group": {"_id": "$bucket", "clicks": {"$sum": 1}}},
+                {"$sort": {"clicks": -1, "_id": 1}},
+            ]))
+        return {
+            "hours": grouped(hour_expr),
+            "periods": grouped(period_expr),
+            "days": grouped(day_expr),
+        }
 
     # Extra Yato account-management features.
     def set_user_banned(self, user_id: int, banned: bool) -> None:

@@ -12,6 +12,7 @@ import os
 import shutil
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -311,6 +312,15 @@ class SQLiteStore:
             self._connection.execute(
                 "DELETE FROM scheduled_message_deletions WHERE chat_id=? AND message_id=?",
                 (int(chat_id), int(message_id)),
+            )
+
+    def retry_scheduled_message_deletion(self, chat_id: int, message_id: int,
+                                         delay_seconds: float, error: str = "") -> None:
+        next_attempt = time.time() + max(5.0, float(delay_seconds))
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE scheduled_message_deletions SET delete_at=? WHERE chat_id=? AND message_id=?",
+                (next_attempt, int(chat_id), int(message_id)),
             )
 
     def close(self) -> None:
