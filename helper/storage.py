@@ -80,11 +80,20 @@ async def deliver_archived_message(
     reply_markup=None,
     hide_caption: bool = False,
 ):
-    """Read an explicit archive message ID and copy it to a destination chat."""
-    archived = await _get_by_id(client, archive_channel_id, message_id)
-    if not archived or int(getattr(archived, "id", 0)) != int(message_id):
-        raise LookupError(f"Archive message {message_id} is no longer available")
-    kwargs = {"chat_id": destination_chat_id}
+    """Copy one archive message with a single Telegram request when supported.
+
+    ``Message.copy()`` required fetching the archive message first and then
+    copying it, which added an avoidable network round trip to every single-file
+    link. Pyrogram/Pyrofork's ``Client.copy_message`` accepts the source chat and
+    message ID directly, while retaining the same copy semantics and options.
+    A compatibility fallback remains for lightweight adapters that only expose
+    ``get_messages`` and ``Message.copy``.
+    """
+    kwargs = {
+        "chat_id": destination_chat_id,
+        "from_chat_id": archive_channel_id,
+        "message_id": int(message_id),
+    }
     if protect_content:
         kwargs["protect_content"] = True
     if reply_markup is not None:
@@ -92,25 +101,69 @@ async def deliver_archived_message(
     if hide_caption:
         kwargs["caption"] = ""
         kwargs["caption_entities"] = []
-    for attempt in range(MAX_TELEGRAM_RETRIES):
+
+    copy_method = getattr(client, "copy_message", None)
+    use_direct_copy = callable(copy_method)
+    delivered_message = None
+
+    if use_direct_copy:
+        for attempt in range(MAX_TELEGRAM_RETRIES):
+            try:
+                delivered_message = await copy_method(**kwargs)
+                break
+            except TypeError:
+                # Some Pyrogram-compatible test adapters expose a reduced API.
+                # Use the original path rather than weakening delivery options.
+                use_direct_copy = False
+                break
+            except FloodWait as wait:
+                delay = max(1, int(getattr(wait, "value", 1) or 1))
+                logger.warning(
+                    "Telegram FloodWait while delivering archive message %s; sleeping %s seconds.",
+                    message_id, delay,
+                )
+                await asyncio.sleep(delay)
+            except (TimeoutError, ConnectionError, OSError):
+                if attempt + 1 >= MAX_TELEGRAM_RETRIES:
+                    raise
+                await asyncio.sleep(min(2 ** attempt, 8))
+
+    if not use_direct_copy:
+        archived = await _get_by_id(client, archive_channel_id, message_id)
+        if not archived or int(getattr(archived, "id", 0)) != int(message_id):
+            raise LookupError(f"Archive message {message_id} is no longer available")
+        fallback_kwargs = {"chat_id": destination_chat_id}
+        if protect_content:
+            fallback_kwargs["protect_content"] = True
+        if reply_markup is not None:
+            fallback_kwargs["reply_markup"] = reply_markup
+        if hide_caption:
+            fallback_kwargs["caption"] = ""
+            fallback_kwargs["caption_entities"] = []
+        for attempt in range(MAX_TELEGRAM_RETRIES):
+            try:
+                delivered_message = await archived.copy(**fallback_kwargs)
+                break
+            except FloodWait as wait:
+                delay = max(1, int(getattr(wait, "value", 1) or 1))
+                logger.warning(
+                    "Telegram FloodWait while delivering archive message %s; sleeping %s seconds.",
+                    message_id, delay,
+                )
+                await asyncio.sleep(delay)
+            except (TimeoutError, ConnectionError, OSError):
+                if attempt + 1 >= MAX_TELEGRAM_RETRIES:
+                    raise
+                await asyncio.sleep(min(2 ** attempt, 8))
+
+    if not delivered_message:
+        raise RuntimeError(f"Could not deliver archive message {message_id} after retries")
+    if on_delivered:
         try:
-            delivered_message = await archived.copy(**kwargs)
-            if on_delivered and delivered_message:
-                try:
-                    on_delivered(delivered_message)
-                except Exception:
-                    logger.exception("Could not schedule auto-delete for delivered message %s", message_id)
-            return delivered_message
-        except FloodWait as wait:
-            delay = max(1, int(getattr(wait, "value", 1) or 1))
-            logger.warning("Telegram FloodWait while delivering archive message %s; sleeping %s seconds.",
-                           message_id, delay)
-            await asyncio.sleep(delay)
-        except (TimeoutError, ConnectionError, OSError):
-            if attempt + 1 >= MAX_TELEGRAM_RETRIES:
-                raise
-            await asyncio.sleep(min(2 ** attempt, 8))
-    raise RuntimeError(f"Could not deliver archive message {message_id} after retries")
+            on_delivered(delivered_message)
+        except Exception:
+            logger.exception("Could not schedule auto-delete for delivered message %s", message_id)
+    return delivered_message
 
 
 def encode_batch_manifest(message_ids: Sequence[int]) -> str:
@@ -198,27 +251,84 @@ async def save_auto_batch_manifest(
     return level[0]
 
 
-async def _expand_auto_manifest(client: Client, archive_channel_id: int, manifest_id: int, depth: int = 0):
+async def _get_many_by_id(client: Client, chat_id: int, message_ids: Sequence[int]):
+    """Fetch an ordered set of explicit IDs in one Telegram request when possible."""
+    ids = [int(item) for item in message_ids]
+    if not ids:
+        return {}
+    try:
+        result = await client.get_messages(chat_id=chat_id, message_ids=ids)
+    except TypeError:
+        try:
+            result = await client.get_messages(chat_id, ids)
+        except TypeError:
+            # Compatibility path for adapters that only accept one ID at a time.
+            results = await asyncio.gather(*(_get_by_id(client, chat_id, item) for item in ids))
+            return {
+                int(getattr(item, "id", 0)): item
+                for item in results
+                if item and not getattr(item, "empty", False)
+            }
+    if not isinstance(result, (list, tuple)):
+        result = [result]
+    return {
+        int(getattr(item, "id", 0)): item
+        for item in result
+        if item and not getattr(item, "empty", False) and int(getattr(item, "id", 0) or 0) > 0
+    }
+
+
+async def _expand_auto_manifest(
+    client: Client,
+    archive_channel_id: int,
+    manifest_id: int,
+    depth: int = 0,
+    manifest=None,
+    fetch_semaphore=None,
+):
+    """Expand an auto-batch tree without re-fetching its root or serial reads."""
     if depth > 12:
         raise ValueError("Auto batch manifest nesting is invalid")
-    manifest = await _get_by_id(client, archive_channel_id, manifest_id)
+    if manifest is None:
+        manifest = await _get_by_id(client, archive_channel_id, manifest_id)
     if not manifest or int(getattr(manifest, "id", 0)) != int(manifest_id):
         raise LookupError(f"Batch manifest {manifest_id} is no longer available")
+
     text = getattr(manifest, "text", None) or ""
-    if text.startswith(AUTO_BATCH_MANIFEST_PREFIX):
-        try:
-            children = json.loads(text[len(AUTO_BATCH_MANIFEST_PREFIX):])
-        except (TypeError, json.JSONDecodeError) as exc:
-            raise ValueError("Invalid auto batch index") from exc
-        if not isinstance(children, list) or not children or len(children) > AUTO_MANIFEST_FANOUT:
-            raise ValueError("Invalid auto batch index")
-        expanded = []
-        for child in children:
-            if type(child) is not int or child <= 0:
-                raise ValueError("Invalid auto batch child reference")
-            expanded.extend(await _expand_auto_manifest(client, archive_channel_id, child, depth + 1))
-        return expanded
-    return decode_batch_manifest(text)
+    if not text.startswith(AUTO_BATCH_MANIFEST_PREFIX):
+        return decode_batch_manifest(text)
+
+    try:
+        children = json.loads(text[len(AUTO_BATCH_MANIFEST_PREFIX):])
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ValueError("Invalid auto batch index") from exc
+    if not isinstance(children, list) or not children or len(children) > AUTO_MANIFEST_FANOUT:
+        raise ValueError("Invalid auto batch index")
+    if any(type(child) is not int or child <= 0 for child in children):
+        raise ValueError("Invalid auto batch child reference")
+
+    # Each node has at most AUTO_MANIFEST_FANOUT children. Fetch all children
+    # together instead of making one serial GetMessages request per manifest.
+    if fetch_semaphore is None:
+        fetch_semaphore = asyncio.Semaphore(8)
+    async with fetch_semaphore:
+        child_messages = await _get_many_by_id(client, archive_channel_id, children)
+    missing = [child for child in children if child not in child_messages]
+    if missing:
+        raise LookupError(f"Auto batch manifest children are unavailable: {missing[:5]}")
+
+    expanded_children = await asyncio.gather(*(
+        _expand_auto_manifest(
+            client,
+            archive_channel_id,
+            child,
+            depth + 1,
+            manifest=child_messages[child],
+            fetch_semaphore=fetch_semaphore,
+        )
+        for child in children
+    ))
+    return [message_id for child_ids in expanded_children for message_id in child_ids]
 
 
 
@@ -382,7 +492,11 @@ async def deliver_archived_batch(
         raise LookupError(f"Batch manifest {manifest_message_id} is no longer available")
     root_text = getattr(root, "text", None) or ""
     if root_text.startswith(AUTO_BATCH_MANIFEST_PREFIX):
-        ids = await _expand_auto_manifest(client, archive_channel_id, manifest_message_id)
+        # The root was already read above; pass it through to avoid a second
+        # Telegram round trip before expanding the children.
+        ids = await _expand_auto_manifest(
+            client, archive_channel_id, manifest_message_id, manifest=root
+        )
     else:
         ids = decode_batch_manifest(root_text)
     return await deliver_archived_messages(
