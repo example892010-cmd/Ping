@@ -24,6 +24,19 @@ class FakeClient:
         return self.message
 
 
+
+
+class DirectCopyClient(FakeClient):
+    def __init__(self, delivered=None):
+        super().__init__(None)
+        self.delivered = delivered or FakeMessage(900)
+        self.copy_calls = []
+
+    async def copy_message(self, **kwargs):
+        self.copy_calls.append(kwargs)
+        return self.delivered
+
+
 class StorageTests(unittest.TestCase):
     def test_archive_copy_is_read_back_before_id_returned(self):
         async def run():
@@ -49,6 +62,34 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(delivered.id, 54321)
             self.assertEqual(archived.copy_calls, [{"chat_id": 555, "protect_content": True}])
             self.assertEqual(client.lookups, [{"chat_id": -1001234567890, "message_ids": 77}])
+        asyncio.run(run())
+
+
+    def test_single_file_delivery_uses_one_direct_copy_request(self):
+        async def run():
+            client = DirectCopyClient()
+            scheduled = []
+            delivered = await deliver_archived_message(
+                client,
+                -1001234567890,
+                77,
+                555,
+                protect_content=True,
+                on_delivered=scheduled.append,
+                hide_caption=True,
+            )
+            self.assertEqual(delivered.id, 900)
+            self.assertEqual(len(client.copy_calls), 1)
+            self.assertEqual(client.lookups, [])
+            self.assertEqual(client.copy_calls[0], {
+                "chat_id": 555,
+                "from_chat_id": -1001234567890,
+                "message_id": 77,
+                "protect_content": True,
+                "caption": "",
+                "caption_entities": [],
+            })
+            self.assertEqual(scheduled, [delivered])
         asyncio.run(run())
 
     def test_missing_archive_message_is_rejected(self):
