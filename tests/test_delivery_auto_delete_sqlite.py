@@ -27,3 +27,19 @@ def test_scheduled_delivery_deletion_updates_existing_deadline(tmp_path):
     assert len(due) == 1
     assert due[0]["delete_at"] == 2000
     store.close()
+
+
+def test_batch_scheduled_deletions_are_written_together(tmp_path):
+    store = SQLiteStore(str(tmp_path / "aniflix.sqlite3"))
+    store.schedule_message_deletions([
+        {"chat_id": 321, "message_id": 11, "delete_at": 3000},
+        {"chat_id": 321, "message_id": 12, "delete_at": 3000},
+        {"chat_id": 321, "message_id": 13, "delete_at": 3000},
+    ], retrieval_link="https://t.me/example?start=batch_test")
+
+    due = store.get_due_message_deletions(3000, limit=10)
+    assert [(item["chat_id"], item["message_id"]) for item in due] == [
+        (321, 11), (321, 12), (321, 13)
+    ]
+    assert all(item["delete_at"] == 3000 for item in due)
+    store.close()

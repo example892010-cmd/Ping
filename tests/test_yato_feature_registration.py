@@ -18,7 +18,8 @@ class YatoFeatureRegistrationTests(unittest.TestCase):
         self.assertIn('info["is_active"] = False', source)
         self.assertNotIn('registry.pop(', source)
         bot_source = (ROOT / "bot.py").read_text(encoding="utf-8")
-        self.assertIn("database.get_link(param)", bot_source)
+        self.assertIn("link_reader = getattr(database, \"get_link\", None)", bot_source)
+        self.assertIn("asyncio.to_thread(link_reader, param)", bot_source)
 
     def test_yato_cancel_is_scoped_and_consumed_messages_are_tracked(self):
         source = (ROOT / "helper" / "yato_features.py").read_text(encoding="utf-8")
