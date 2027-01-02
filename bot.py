@@ -950,6 +950,16 @@ async def _delete_private_source_messages(chat_id: int, message_ids: Iterable[in
             logger.exception("Could not delete original private %s messages", label)
 
 
+def _ensure_auto_delete_worker() -> None:
+    global AUTO_DELETE_WORKER_TASK
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return  # In a worker thread; the caller on the event loop handles it.
+    if AUTO_DELETE_WORKER_TASK is None or AUTO_DELETE_WORKER_TASK.done():
+        AUTO_DELETE_WORKER_TASK = asyncio.create_task(_auto_delete_worker())
+
+
 def _schedule_delivered_message_deletion(
     delivered_message: Message,
     retrieval_link: Optional[str] = None,
@@ -976,12 +986,7 @@ def _schedule_delivered_message_deletion(
 
     # The worker normally starts during bot startup. If it ever stopped
     # unexpectedly, ensure a newly scheduled delivery can restart it.
-    global AUTO_DELETE_WORKER_TASK
-    if AUTO_DELETE_WORKER_TASK is None or AUTO_DELETE_WORKER_TASK.done():
-        try:
-            AUTO_DELETE_WORKER_TASK = asyncio.create_task(_auto_delete_worker())
-        except RuntimeError:
-            logger.exception("Could not start auto-delete worker from delivery handler")
+    _ensure_auto_delete_worker()
 
 
 def _auto_delete_duration_label(minutes: int) -> str:
@@ -1033,12 +1038,7 @@ def _schedule_delivered_messages_deletion(
 
     # The worker normally starts during bot startup. If it ever stopped
     # unexpectedly, ensure a newly scheduled delivery can restart it.
-    global AUTO_DELETE_WORKER_TASK
-    if AUTO_DELETE_WORKER_TASK is None or AUTO_DELETE_WORKER_TASK.done():
-        try:
-            AUTO_DELETE_WORKER_TASK = asyncio.create_task(_auto_delete_worker())
-        except RuntimeError:
-            logger.exception("Could not start auto-delete worker from delivery handler")
+    _ensure_auto_delete_worker()
 
 
 async def _finish_delivery_auto_delete(
@@ -1052,16 +1052,18 @@ async def _finish_delivery_auto_delete(
     if not delivered_messages:
         return
     if settings is None:
-        settings = _auto_delete_settings()
+        settings = await asyncio.to_thread(_auto_delete_settings)
     if not settings["enabled"]:
         return
 
     # Start the countdown after the complete batch has been delivered. A bulk
     # upsert avoids one synchronous MongoDB round trip per file.
     deadline = time.time() + settings["minutes"] * 60
-    _schedule_delivered_messages_deletion(
-        delivered_messages, retrieval_link, deadline, settings
+    await asyncio.to_thread(
+        _schedule_delivered_messages_deletion,
+        delivered_messages, retrieval_link, deadline, settings,
     )
+    _ensure_auto_delete_worker()
 
     if not settings["warning_enabled"]:
         return
@@ -1076,8 +1078,9 @@ async def _finish_delivery_auto_delete(
         warning = await client.send_message(user_id, warning_text, parse_mode=None)
         # Warning is removed with the files, but must not trigger a second
         # retrieval notice when the deletion worker processes it.
-        _schedule_delivered_message_deletion(
-            warning, retrieval_link=None, delete_at=deadline, settings=settings
+        await asyncio.to_thread(
+            _schedule_delivered_message_deletion,
+            warning, retrieval_link=None, delete_at=deadline, settings=settings,
         )
     except Exception:
         logger.exception("Could not send the auto-delete warning to user %s", user_id)
@@ -1094,7 +1097,9 @@ async def _auto_delete_worker() -> None:
     while True:
         retrieval_notices = {}
         try:
-            due = database.get_due_message_deletions(time.time(), limit=1000)
+            due = await asyncio.to_thread(
+                database.get_due_message_deletions, time.time(), limit=100
+            )
             grouped = {}
             for item in due:
                 grouped.setdefault(int(item["chat_id"]), []).append(item)
@@ -1114,8 +1119,9 @@ async def _auto_delete_worker() -> None:
                             len(message_ids), chat_id, delay,
                         )
                         for item in chunk:
-                            database.retry_scheduled_message_deletion(
-                                chat_id, int(item["message_id"]), delay, "Telegram FloodWait"
+                            await asyncio.to_thread(
+                                database.retry_scheduled_message_deletion,
+                                chat_id, int(item["message_id"]), delay, "Telegram FloodWait",
                             )
                         continue
                     except Exception as exc:
@@ -1125,6 +1131,15 @@ async def _auto_delete_worker() -> None:
                             "Bulk auto-delete request failed for chat %s (%s messages): %s",
                             chat_id, len(message_ids), exc,
                         )
+                        # One forbidden ID rejects the whole batch, so try the
+                        # rest one by one.
+                        if "MESSAGE_DELETE_FORBIDDEN" in str(exc):
+                            for message_id in message_ids:
+                                try:
+                                    await bot.delete_messages(chat_id, message_id)
+                                except Exception as single_exc:
+                                    logger.debug("Could not delete %s in %s: %s",
+                                                 message_id, chat_id, single_exc)
 
                     try:
                         remaining = await bot.get_messages(chat_id, message_ids)
@@ -1141,8 +1156,9 @@ async def _auto_delete_worker() -> None:
                             chat_id, len(chunk), exc,
                         )
                         for item in chunk:
-                            database.retry_scheduled_message_deletion(
-                                chat_id, int(item["message_id"]), 30, str(exc)
+                            await asyncio.to_thread(
+                                database.retry_scheduled_message_deletion,
+                                chat_id, int(item["message_id"]), 30, str(exc),
                             )
                         continue
 
@@ -1152,8 +1168,20 @@ async def _auto_delete_worker() -> None:
                             # Telegram returned normally but the message still
                             # exists. Keep it queued instead of silently losing it.
                             retry_count = int(item.get("retry_count", 0) or 0)
+                            if retry_count >= 5:
+                                # Give up instead of retrying forever.
+                                await asyncio.to_thread(
+                                    database.remove_scheduled_message_deletion,
+                                    chat_id, message_id,
+                                )
+                                logger.warning(
+                                    "Auto-delete gave up on message %s in %s.",
+                                    message_id, chat_id,
+                                )
+                                continue
                             delay = min(300, 10 * (2 ** min(retry_count, 5)))
-                            database.retry_scheduled_message_deletion(
+                            await asyncio.to_thread(
+                                database.retry_scheduled_message_deletion,
                                 chat_id, message_id, delay,
                                 "Telegram returned but message still exists after deletion",
                             )
@@ -1163,14 +1191,18 @@ async def _auto_delete_worker() -> None:
                             )
                             continue
 
-                        database.remove_scheduled_message_deletion(chat_id, message_id)
+                        await asyncio.to_thread(
+                            database.remove_scheduled_message_deletion, chat_id, message_id
+                        )
                         retrieval_link = item.get("retrieval_link")
                         if retrieval_link:
                             retrieval_notices[(chat_id, retrieval_link)] = True
 
             for chat_id, retrieval_link in retrieval_notices:
                 has_pending = getattr(database, "has_pending_deletions_for_link", None)
-                if callable(has_pending) and has_pending(chat_id, retrieval_link):
+                if callable(has_pending) and await asyncio.to_thread(
+                    has_pending, chat_id, retrieval_link
+                ):
                     continue
                 try:
                     await bot.send_message(
