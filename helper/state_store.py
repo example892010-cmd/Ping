@@ -6,6 +6,7 @@ are never touched.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -51,6 +52,7 @@ class StateStore:
         self.state: Dict[str, Any] = json.loads(json.dumps(DEFAULT_STATE))
         self.state_message_id: Optional[int] = None
         self.revision = 0
+        self._save_lock = asyncio.Lock()
 
     def _merge_defaults(self, data: Dict[str, Any]) -> Dict[str, Any]:
         result = json.loads(json.dumps(DEFAULT_STATE))
@@ -80,11 +82,15 @@ class StateStore:
             logger.warning("Failed to read local state cache: %s", exc)
             return False
 
-    def _save_local_state(self) -> None:
+    def _save_local_state(self, snapshot: Optional[Dict[str, Any]] = None,
+                          revision: Optional[int] = None,
+                          state_message_id: Optional[int] = None) -> None:
         try:
-            to_save = dict(self.state)
-            to_save["_state_message_id"] = self.state_message_id
-            to_save["_revision"] = self.revision
+            to_save = dict(self.state if snapshot is None else snapshot)
+            msg_id = self.state_message_id if state_message_id is None else state_message_id
+            rev = self.revision if revision is None else revision
+            to_save["_state_message_id"] = msg_id
+            to_save["_revision"] = rev
             temporary_path = LOCAL_STATE_FILE + ".tmp"
             with open(temporary_path, "w", encoding="utf-8") as handle:
                 json.dump(to_save, handle, ensure_ascii=False, indent=2)
@@ -94,10 +100,10 @@ class StateStore:
 
     async def load_state(self) -> None:
         """Load the newest known snapshot; old pinned state is imported once."""
-        local_loaded = self._load_local_state()
+        local_loaded = await asyncio.to_thread(self._load_local_state)
         database_loaded = False
         try:
-            snapshot = self.database.load_state()
+            snapshot = await asyncio.to_thread(self.database.load_state)
             if snapshot:
                 data, revision = snapshot
                 if not local_loaded or int(revision) >= self.revision:
@@ -157,7 +163,7 @@ class StateStore:
             self.state = self._merge_defaults(remote_state)
             self.revision = remote_revision
             logger.info("Loaded the newest state from the archive channel.")
-            self._persist_snapshot()
+            await asyncio.to_thread(self._persist_snapshot)
         elif database_loaded or local_loaded:
             logger.info("Keeping newer local/database state; archive state is older or unavailable.")
             await self.save_state()
@@ -169,68 +175,76 @@ class StateStore:
                 "ANIFLIX state message or provide its verified backup before starting."
             )
 
-        self._save_local_state()
+        await asyncio.to_thread(self._save_local_state)
 
-    def _persist_snapshot(self) -> None:
-        snapshot = dict(self.state)
-        if self.state_message_id is not None:
-            snapshot["_state_message_id"] = int(self.state_message_id)
-        self.database.save_state(snapshot, self.revision)
-        self._save_local_state()
+    def _persist_snapshot(self, snapshot: Optional[Dict[str, Any]] = None,
+                          revision: Optional[int] = None,
+                          state_message_id: Optional[int] = None) -> None:
+        data = dict(self.state if snapshot is None else snapshot)
+        msg_id = self.state_message_id if state_message_id is None else state_message_id
+        rev = self.revision if revision is None else revision
+        if msg_id is not None:
+            data["_state_message_id"] = int(msg_id)
+        self.database.save_state(data, rev)
+        self._save_local_state(data, rev, msg_id)
 
     async def save_state(self) -> None:
         """Persist MongoDB first, then local cache and the legacy Telegram state record."""
-        self.revision += 1
-        try:
-            self._persist_snapshot()
-        except Exception:
-            logger.exception("Could not persist ANIFLIX state in MongoDB.")
-            self.revision -= 1
-            return
-
-        if not self.archive_channel_id:
-            return
-
-        remote_data = dict(self.state)
-        remote_data["_revision"] = self.revision
-        content = f"{STATE_TAG}\n" + json.dumps(remote_data, ensure_ascii=False, separators=(",", ":"))
-        if len(content) > 4000:
-            logger.error("State too large for one Telegram message; MongoDB copy is preserved.")
-            return
-
-        try:
-            if self.state_message_id:
-                try:
-                    await self.client.edit_message_text(
-                        chat_id=self.archive_channel_id,
-                        message_id=self.state_message_id,
-                        text=content,
-                        parse_mode=None,
-                    )
-                    return
-                except RPCError as exc:
-                    logger.warning("Could not edit tracked state message %s: %s",
-                                   self.state_message_id, exc)
-
-            message = await self.client.send_message(
-                chat_id=self.archive_channel_id,
-                text=content,
-                parse_mode=None,
-            )
-            if not message or not getattr(message, "id", None):
-                raise RuntimeError("Telegram did not return a state message ID")
-            self.state_message_id = int(message.id)
-            self._persist_snapshot()
+        async with self._save_lock:
+            self.revision += 1
+            rev = self.revision
+            msg_id = self.state_message_id
+            snapshot = json.loads(json.dumps(self.state))
             try:
-                await self.client.pin_chat_message(
+                await asyncio.to_thread(self._persist_snapshot, snapshot, rev, msg_id)
+            except Exception:
+                logger.exception("Could not persist ANIFLIX state in MongoDB.")
+                self.revision -= 1
+                return
+
+            if not self.archive_channel_id:
+                return
+
+            remote_data = dict(snapshot)
+            remote_data["_revision"] = rev
+            content = f"{STATE_TAG}\n" + json.dumps(remote_data, ensure_ascii=False, separators=(",", ":"))
+            if len(content) > 4000:
+                logger.error("State too large for one Telegram message; MongoDB copy is preserved.")
+                return
+
+            try:
+                if self.state_message_id:
+                    try:
+                        await self.client.edit_message_text(
+                            chat_id=self.archive_channel_id,
+                            message_id=self.state_message_id,
+                            text=content,
+                            parse_mode=None,
+                        )
+                        return
+                    except RPCError as exc:
+                        logger.warning("Could not edit tracked state message %s: %s",
+                                       self.state_message_id, exc)
+
+                message = await self.client.send_message(
                     chat_id=self.archive_channel_id,
-                    message_id=message.id,
-                    both_sides=True,
+                    text=content,
+                    parse_mode=None,
                 )
-            except Exception as exc:
-                logger.warning("Could not pin state message; check pin permissions: %s", exc)
-        except Exception:
-            logger.exception("Could not update Telegram's state recovery message.")
+                if not message or not getattr(message, "id", None):
+                    raise RuntimeError("Telegram did not return a state message ID")
+                self.state_message_id = int(message.id)
+                await asyncio.to_thread(self._persist_snapshot, snapshot, rev, self.state_message_id)
+                try:
+                    await self.client.pin_chat_message(
+                        chat_id=self.archive_channel_id,
+                        message_id=message.id,
+                        both_sides=True,
+                    )
+                except Exception as exc:
+                    logger.warning("Could not pin state message; check pin permissions: %s", exc)
+            except Exception:
+                logger.exception("Could not update Telegram's state recovery message.")
 
     def get(self, key: str, default: Any = None) -> Any:
         return self.state.get(key, default)
@@ -412,10 +426,11 @@ class StateStore:
     async def record_user(self, user_id: int, first_name: str = "",
                           last_name: str = "", username: str = "") -> None:
         user_id = int(user_id)
-        users = {int(item) for item in self.state.get("users", [])}
-        is_new = user_id not in users
-        users.add(user_id)
-        self.state["users"] = sorted(users)
+        users_list = self.state.setdefault("users", [])
+        is_new = user_id not in users_list
+        if is_new:
+            users_list.append(user_id)
+            users_list.sort()
         profiles = self.state.setdefault("user_profiles", {})
         profile = {
             "first_name": str(first_name or ""),
@@ -425,7 +440,7 @@ class StateStore:
         if profiles.get(str(user_id)) != profile or is_new:
             profiles[str(user_id)] = profile
             stats = self.state.setdefault("stats", dict(DEFAULT_STATE["stats"]))
-            stats["total_users"] = len(users)
+            stats["total_users"] = len(users_list)
             await self.save_state()
 
     def close(self) -> None:
