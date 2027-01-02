@@ -11,7 +11,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from pymongo import MongoClient, ASCENDING
+from pymongo import MongoClient, ASCENDING, UpdateOne
 from pymongo.errors import DuplicateKeyError
 
 logger = logging.getLogger(__name__)
@@ -155,6 +155,33 @@ class MongoStore:
                       "last_error": None}},
             upsert=True,
         )
+
+    def schedule_message_deletions(self, jobs: list[dict[str, Any]],
+                                   retrieval_link: Optional[str] = None) -> None:
+        """Upsert a complete retrieval's deletion queue using one MongoDB bulk write."""
+        if not jobs:
+            return
+        now = datetime.now(timezone.utc)
+        operations = []
+        for job in jobs:
+            chat_id = int(job["chat_id"])
+            message_id = int(job["message_id"])
+            delete_at = float(job["delete_at"])
+            if chat_id == 0 or message_id <= 0:
+                continue
+            operations.append(UpdateOne(
+                {"chat_id": chat_id, "message_id": message_id},
+                {"$set": {
+                    "delete_at": delete_at,
+                    "retrieval_link": retrieval_link,
+                    "created_at": now,
+                    "retry_count": 0,
+                    "last_error": None,
+                }},
+                upsert=True,
+            ))
+        if operations:
+            self.deletions.bulk_write(operations, ordered=False)
 
     def get_due_message_deletions(self, now: float, limit: int = 100) -> list[dict[str, Any]]:
         docs = self.deletions.find({"delete_at": {"$lte": float(now)}}).sort("delete_at", ASCENDING).limit(max(1, min(1000, int(limit))))

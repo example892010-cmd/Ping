@@ -288,14 +288,30 @@ class SQLiteStore:
             )
 
     def schedule_message_deletion(self, chat_id: int, message_id: int, delete_at: float) -> None:
-        """Persist a delivered-message deletion deadline; archive messages are never queued."""
+        """Persist one delivered-message deletion deadline; archive messages are never queued."""
+        self.schedule_message_deletions([{
+            "chat_id": chat_id, "message_id": message_id, "delete_at": delete_at
+        }])
+
+    def schedule_message_deletions(self, jobs: list[dict[str, Any]],
+                                   retrieval_link: Optional[str] = None) -> None:
+        """Persist one retrieval's deletion deadlines in a single SQLite transaction."""
+        if not jobs:
+            return
         now = datetime.now(timezone.utc).isoformat()
+        values = [
+            (int(job["chat_id"]), int(job["message_id"]), float(job["delete_at"]), now)
+            for job in jobs
+            if int(job["chat_id"]) != 0 and int(job["message_id"]) > 0
+        ]
+        if not values:
+            return
         with self._lock, self._connection:
-            self._connection.execute(
+            self._connection.executemany(
                 "INSERT INTO scheduled_message_deletions(chat_id, message_id, delete_at, created_at) "
                 "VALUES(?, ?, ?, ?) ON CONFLICT(chat_id, message_id) "
                 "DO UPDATE SET delete_at=excluded.delete_at",
-                (int(chat_id), int(message_id), float(delete_at), now),
+                values,
             )
 
     def get_due_message_deletions(self, now: float, limit: int = 100) -> list[dict[str, Any]]:
