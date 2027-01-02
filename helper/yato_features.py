@@ -32,6 +32,21 @@ YATO_COMMANDS = [
     "genlink", "nbatch", "dbbatch",
 ]
 
+_BOT_SELF_ID: int | None = None
+
+
+async def _get_bot_user_id(client) -> int:
+    global _BOT_SELF_ID
+    if _BOT_SELF_ID is not None:
+        return _BOT_SELF_ID
+    me = getattr(client, "me", None)
+    if me and getattr(me, "id", None):
+        _BOT_SELF_ID = int(me.id)
+        return _BOT_SELF_ID
+    fetched = await client.get_me()
+    _BOT_SELF_ID = int(fetched.id)
+    return _BOT_SELF_ID
+
 
 def _parse_duration(value: str) -> timedelta | None:
     """Parse durations such as 30d, 12h, 4w, 2m (months as 30 days)."""
@@ -66,8 +81,8 @@ def _db_registry(bot) -> dict[str, dict]:
     return {str(k): dict(v) for k, v in registry.items()}
 
 
-def _persist_db_registry(bot, registry: dict[str, dict]) -> None:
-    bot.state_store.database.set_db_channels(registry)
+async def _persist_db_registry_async(bot, registry: dict[str, dict]) -> None:
+    await asyncio.to_thread(bot.state_store.database.set_db_channels, registry)
     bot.db_channels = registry
 
 
@@ -131,7 +146,9 @@ async def _send_yato_link(client, reply_to, channel_id: int, message_ids: list[i
     payload = encode_yato_message_reference(channel_id, message_ids)
     url = f"https://t.me/{bot.username}?start={payload}"
     try:
-        bot.state_store.database.record_link(payload, "yato_legacy", message_ids[0], channel_id)
+        await asyncio.to_thread(
+            bot.state_store.database.record_link, payload, "yato_legacy", message_ids[0], channel_id
+        )
         await bot.state_store.update_stats(total_links=1)
     except Exception:
         logger.exception("Could not index direct Yato archive link %s", payload)
@@ -148,7 +165,9 @@ async def _attach_archive_share_button(client, message, channel_id: int, bot):
     markup = InlineKeyboardMarkup([[InlineKeyboardButton("🔁 Share URL", url=f"https://telegram.me/share/url?url={url}")]])
     await message.edit_reply_markup(reply_markup=markup)
     try:
-        bot.state_store.database.record_link(payload, "yato_legacy", int(message.id), channel_id)
+        await asyncio.to_thread(
+            bot.state_store.database.record_link, payload, "yato_legacy", int(message.id), channel_id
+        )
     except Exception:
         logger.exception("Could not index auto-generated archive post link.")
 
@@ -184,7 +203,7 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
             return await message.reply_text("The configured owner cannot be banned.")
         if is_admin(target) and not is_owner(message.from_user.id):
             return await message.reply_text("Only the owner can ban another administrator.")
-        bot.state_store.database.set_user_banned(target, True)
+        await asyncio.to_thread(bot.state_store.database.set_user_banned, target, True)
         await message.reply_text(f"✅ User `{target}` has been banned.")
 
     async def unban_user(client, message):
@@ -194,7 +213,7 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
         target = _command_user_id(message, args)
         if not target:
             return await message.reply_text("Usage: `/unban <user_id>` or reply to a user's message with `/unban`.")
-        bot.state_store.database.set_user_banned(target, False)
+        await asyncio.to_thread(bot.state_store.database.set_user_banned, target, False)
         await message.reply_text(f"✅ User `{target}` has been unbanned.")
 
     async def add_premium(client, message):
@@ -212,7 +231,7 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
                 return await message.reply_text("Invalid duration. Use formats such as `12h`, `30d`, `4w`, or `1y`.")
             expiry = datetime.now(timezone.utc) + duration
             duration_label = f"until `{expiry.strftime('%Y-%m-%d %H:%M UTC')}`"
-        bot.state_store.database.set_user_premium(target, expiry)
+        await asyncio.to_thread(bot.state_store.database.set_user_premium, target, expiry)
         await message.reply_text(f"✅ Premium activated for `{target}` {duration_label}.")
         try:
             await client.send_message(target, f"🎉 Your ANIFLIX premium membership is active {duration_label}.")
@@ -226,7 +245,7 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
         target = _command_user_id(message, args)
         if not target:
             return await message.reply_text("Usage: `/delpremium <user_id>`")
-        bot.state_store.database.remove_user_premium(target)
+        await asyncio.to_thread(bot.state_store.database.remove_user_premium, target)
         await message.reply_text(f"✅ Premium membership removed for `{target}`.")
         try:
             await client.send_message(target, "Your ANIFLIX premium membership has ended.")
@@ -236,13 +255,15 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
     async def premium_users(client, message):
         if not is_admin(message.from_user.id):
             return
-        ids = sorted(bot.state_store.database.list_premium_users())
+        ids = sorted(await asyncio.to_thread(bot.state_store.database.list_premium_users))
         if not ids:
             return await message.reply_text("No active premium users.")
+        expiries = await asyncio.gather(*(
+            asyncio.to_thread(bot.state_store.database.get_user_premium_expiry, uid)
+            for uid in ids
+        ))
         lines = []
-        now = datetime.now(timezone.utc)
-        for uid in ids:
-            expiry = bot.state_store.database.get_user_premium_expiry(uid)
+        for uid, expiry in zip(ids, expiries):
             if expiry is None:
                 status = "Permanent"
             else:
@@ -255,8 +276,10 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
 
     async def profile(client, message):
         uid = int(message.from_user.id)
-        expiry = bot.state_store.database.get_user_premium_expiry(uid)
-        premium = bot.state_store.database.is_user_premium(uid)
+        expiry, premium = await asyncio.gather(
+            asyncio.to_thread(bot.state_store.database.get_user_premium_expiry, uid),
+            asyncio.to_thread(bot.state_store.database.is_user_premium, uid),
+        )
         if premium and expiry:
             if expiry.tzinfo is None:
                 expiry = expiry.replace(tzinfo=timezone.utc)
@@ -275,7 +298,7 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
         uid = int(message.from_user.id)
         if is_admin(uid):
             return await message.reply_text("This request command is intended for users.")
-        if not bot.state_store.database.is_user_premium(uid):
+        if not await asyncio.to_thread(bot.state_store.database.is_user_premium, uid):
             return await message.reply_text("❌ This feature is available to premium users only.")
         args = (message.text or "").split(maxsplit=1)
         if len(args) < 2 or not args[1].strip():
@@ -293,7 +316,7 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
             return
         if not message.reply_to_message:
             return await message.reply_text("Reply to a message with `/pbroadcast` to send and pin it to active premium users.")
-        users = sorted(bot.state_store.database.list_premium_users())
+        users = sorted(await asyncio.to_thread(bot.state_store.database.list_premium_users))
         status = await message.reply_text(f"📣 Sending to {len(users)} active premium users...")
         sent = failed = 0
         for uid in users:
@@ -319,27 +342,33 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
             return
         data = bot.state_store.get_stats()
         users = len(set(int(x) for x in bot.state_store.get("users", [])))
-        premium = len(bot.state_store.database.list_premium_users())
+        premium = len(await asyncio.to_thread(bot.state_store.database.list_premium_users))
         uptime_seconds = max(0, int(time.time() - getattr(bot, "started_at", time.time())))
         days, remainder = divmod(uptime_seconds, 86400)
         hours, remainder = divmod(remainder, 3600)
         minutes, _ = divmod(remainder, 60)
         uptime = f"{days}d {hours}h {minutes}m"
-        total, used, free = shutil.disk_usage("/")
+        total, used, free = await asyncio.to_thread(shutil.disk_usage, "/")
         disk_pct = (used / total * 100) if total else 0
         system_lines = [f"Disk: `{used / (1024**3):.2f} / {total / (1024**3):.2f} GB ({disk_pct:.1f}%)`"]
         try:
             import psutil
-            ram = psutil.virtual_memory()
-            swap = psutil.swap_memory()
-            process = psutil.Process()
-            cpu_pct = await asyncio.to_thread(psutil.cpu_percent, interval=0.2)
-            process_cpu = await asyncio.to_thread(process.cpu_percent, interval=0.2)
+
+            def _read_psutil():
+                ram = psutil.virtual_memory()
+                swap = psutil.swap_memory()
+                process = psutil.Process()
+                cpu_pct = psutil.cpu_percent(interval=0.1)
+                process_cpu = process.cpu_percent(interval=None)
+                rss_mb = process.memory_info().rss / (1024**2)
+                return ram, swap, cpu_pct, process_cpu, rss_mb
+
+            ram, swap, cpu_pct, process_cpu, rss_mb = await asyncio.to_thread(_read_psutil)
             system_lines.extend([
                 f"RAM: `{ram.used / (1024**3):.2f} / {ram.total / (1024**3):.2f} GB ({ram.percent:.1f}%)`",
                 f"Swap: `{swap.used / (1024**3):.2f} / {swap.total / (1024**3):.2f} GB ({swap.percent:.1f}%)`",
                 f"CPU: `{cpu_pct:.1f}%` (bot process `{process_cpu:.1f}%`)",
-                f"Bot memory: `{process.memory_info().rss / (1024**2):.1f} MB`",
+                f"Bot memory: `{rss_mb:.1f} MB`",
             ])
         except Exception as exc:
             system_lines.append(f"RAM/CPU details unavailable: `{str(exc)[:120]}`")
@@ -393,9 +422,11 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
         if str(channel_id) in registry:
             return await message.reply_text("That archive channel is already registered.")
         try:
-            chat = await client.get_chat(channel_id)
-            me = await client.get_me()
-            member = await client.get_chat_member(channel_id, me.id)
+            self_id = await _get_bot_user_id(client)
+            chat, member = await asyncio.gather(
+                client.get_chat(channel_id),
+                client.get_chat_member(channel_id, self_id),
+            )
             status = str(getattr(member, "status", "")).lower()
             if "administrator" not in status and "owner" not in status and "creator" not in status:
                 return await message.reply_text("Promote the bot to administrator in that channel first.")
@@ -407,7 +438,7 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
             "is_active": True,
             "added_by": int(message.from_user.id),
         }
-        _persist_db_registry(bot, registry)
+        await _persist_db_registry_async(bot, registry)
         await message.reply_text(f"✅ Added archive channel **{chat.title or channel_id}** (`{channel_id}`). It is secondary; existing links are unchanged.")
 
     async def remove_db(client, message):
@@ -427,8 +458,6 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
         info = registry.get(str(channel_id))
         if not info:
             return await message.reply_text("That archive channel is not registered.")
-        # Keep its channel ID in the registry so pre-existing Yato get-… links
-        # that were never indexed in MongoDB can still decode their multiplier.
         was_primary = bool(info.get("is_primary")) or bot.primary_db_channel == channel_id
         info["is_active"] = False
         info["is_primary"] = False
@@ -444,7 +473,7 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
             bot.primary_db_channel = base
             bot.archive_channel_id = base
             bot.file_storage.archive_channel_id = base
-        _persist_db_registry(bot, registry)
+        await _persist_db_registry_async(bot, registry)
         await message.reply_text(
             f"✅ Channel `{channel_id}` was removed from future storage selection. "
             "Its registry ID is retained (inactive) so old Yato links can still resolve. "
@@ -473,16 +502,18 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
             return await message.reply_text("Select another primary archive with `/setprimarydb` before disabling this one.")
         if active:
             try:
-                await client.get_chat(channel_id)
-                me = await client.get_me()
-                member = await client.get_chat_member(channel_id, me.id)
+                self_id = await _get_bot_user_id(client)
+                _, member = await asyncio.gather(
+                    client.get_chat(channel_id),
+                    client.get_chat_member(channel_id, self_id),
+                )
                 status = str(getattr(member, "status", "")).lower()
                 if not any(token in status for token in ("administrator", "owner", "creator")):
                     return await message.reply_text("Promote the bot to administrator in this channel first.")
             except Exception as exc:
                 return await message.reply_text(f"Cannot activate this channel: `{exc}`")
         info["is_active"] = active
-        _persist_db_registry(bot, registry)
+        await _persist_db_registry_async(bot, registry)
         await message.reply_text(f"✅ Archive channel `{channel_id}` is now **{'ACTIVE' if active else 'INACTIVE'}**. Existing links remain mapped to their original channel.")
 
     async def set_primary_db(client, message):
@@ -506,7 +537,7 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
         bot.primary_db_channel = channel_id
         bot.archive_channel_id = channel_id
         bot.file_storage.archive_channel_id = channel_id
-        _persist_db_registry(bot, registry)
+        await _persist_db_registry_async(bot, registry)
         await message.reply_text(f"✅ New files will be stored in **{info.get('name', 'Archive')}** (`{channel_id}`). Old links continue to use their recorded channel.")
 
     async def set_button(client, message):
@@ -519,16 +550,18 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
         if not label or len(label) > 64 or not url.startswith(("https://", "http://", "tg://")):
             return await message.reply_text("Button text must be 1–64 characters and URL must start with https://, http:// or tg://.")
         db = bot.state_store.database
-        db.set_app_setting("delivery", "button_label", label)
-        db.set_app_setting("delivery", "button_url", url)
-        db.set_app_setting("delivery", "button_enabled", True)
+        await asyncio.gather(
+            asyncio.to_thread(db.set_app_setting, "delivery", "button_label", label),
+            asyncio.to_thread(db.set_app_setting, "delivery", "button_url", url),
+            asyncio.to_thread(db.set_app_setting, "delivery", "button_enabled", True),
+        )
         await message.reply_text("✅ Custom content button saved and enabled.")
 
     async def remove_button(client, message):
         if not is_admin(message.from_user.id):
             return
         db = bot.state_store.database
-        db.set_app_setting("delivery", "button_enabled", False)
+        await asyncio.to_thread(db.set_app_setting, "delivery", "button_enabled", False)
         await message.reply_text("✅ Custom content button disabled. Saved label and URL were retained.")
 
     async def hide_caption(client, message):
@@ -536,10 +569,10 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
             return
         args = (message.text or "").split()
         if len(args) != 2 or args[1].lower() not in {"on", "off"}:
-            current = bot.state_store.database.get_app_setting("delivery", "hide_caption", False)
+            current = await asyncio.to_thread(bot.state_store.database.get_app_setting, "delivery", "hide_caption", False)
             return await message.reply_text(f"Hide captions is currently **{'ON' if current else 'OFF'}**. Use `/hidecaption on` or `/hidecaption off`.")
         value = args[1].lower() == "on"
-        bot.state_store.database.set_app_setting("delivery", "hide_caption", value)
+        await asyncio.to_thread(bot.state_store.database.set_app_setting, "delivery", "hide_caption", value)
         await message.reply_text(f"✅ Hide captions: **{'ON' if value else 'OFF'}**.")
 
     async def protect_content(client, message):
@@ -547,10 +580,10 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
             return
         args = (message.text or "").split()
         if len(args) != 2 or args[1].lower() not in {"on", "off"}:
-            current = bot.state_store.database.get_app_setting("delivery", "protect_content", False)
+            current = await asyncio.to_thread(bot.state_store.database.get_app_setting, "delivery", "protect_content", False)
             return await message.reply_text(f"Protect content is currently **{'ON' if current else 'OFF'}**. Use `/protect on` or `/protect off`.")
         value = args[1].lower() == "on"
-        bot.state_store.database.set_app_setting("delivery", "protect_content", value)
+        await asyncio.to_thread(bot.state_store.database.set_app_setting, "delivery", "protect_content", value)
         await message.reply_text(f"✅ Protect content: **{'ON' if value else 'OFF'}**.")
 
     async def disable_button(client, message):
@@ -558,14 +591,14 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
             return
         args = (message.text or "").split()
         db = bot.state_store.database
-        current = bool(db.get_app_setting("delivery", "disable_archive_buttons", True))
+        current = bool(await asyncio.to_thread(db.get_app_setting, "delivery", "disable_archive_buttons", True))
         if len(args) != 2 or args[1].lower() not in {"on", "off"}:
             return await message.reply_text(
                 f"Archive share buttons are currently **{'DISABLED' if current else 'ENABLED'}**.\n"
                 "Use `/disablebutton on` to hide or `/disablebutton off` to show buttons on new archive posts."
             )
         disabled = args[1].lower() == "on"
-        db.set_app_setting("delivery", "disable_archive_buttons", disabled)
+        await asyncio.to_thread(db.set_app_setting, "delivery", "disable_archive_buttons", disabled)
         await message.reply_text(f"✅ Archive share buttons are now **{'DISABLED' if disabled else 'ENABLED'}** for new posts. Existing archive content is not changed.")
 
     async def about(client, message):
@@ -591,14 +624,17 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
         await message.reply_text(f"Send the new {key.replace('_', ' ')} as text or a photo with caption. Send /cancel to abort.")
 
     async def pending_text_handler(client, message):
+        if not pending_text and not pending_photo and not pending_db_add:
+            return
         if not getattr(message, "from_user", None):
             return
         uid = int(message.from_user.id)
+        if uid not in pending_text and uid not in pending_photo and uid not in pending_db_add:
+            return
         if not is_admin(uid):
             pending_text.pop(uid, None)
             pending_photo.pop(uid, None)
-            if uid in pending_db_add:
-                pending_db_add.discard(uid)
+            pending_db_add.discard(uid)
             return
         raw_text = (message.text or "").strip()
         first_token = raw_text.split(maxsplit=1)[0] if raw_text else ""
@@ -620,9 +656,11 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
                 pending_db_add.discard(uid)
                 return await message.reply_text("That archive channel is already registered.")
             try:
-                chat = await client.get_chat(channel_id)
-                me = await client.get_me()
-                member = await client.get_chat_member(channel_id, me.id)
+                self_id = await _get_bot_user_id(client)
+                chat, member = await asyncio.gather(
+                    client.get_chat(channel_id),
+                    client.get_chat_member(channel_id, self_id),
+                )
                 status = str(getattr(member, "status", "")).lower()
                 if not any(token in status for token in ("administrator", "owner", "creator")):
                     return await message.reply_text("Promote the bot to administrator in that channel first.")
@@ -632,7 +670,7 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
                 "name": getattr(chat, "title", None) or "Archive",
                 "is_primary": False, "is_active": True, "added_by": uid,
             }
-            _persist_db_registry(bot, registry)
+            await _persist_db_registry_async(bot, registry)
             pending_db_add.discard(uid)
             return await message.reply_text(
                 f"✅ Added **{getattr(chat, 'title', None) or 'Archive'}** (`{channel_id}`) as a secondary archive. Existing links and messages are unchanged."
@@ -745,8 +783,10 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
         await message.reply_text("❌ Pending Yato operation cancelled.")
 
     async def link_session_message(client, message):
+        if not getattr(bot, "yato_link_sessions", None):
+            return
         uid = int(message.from_user.id) if getattr(message, "from_user", None) else 0
-        session = getattr(bot, "yato_link_sessions", {}).get(uid)
+        session = bot.yato_link_sessions.get(uid)
         if not session:
             return
         mark_consumed(message)
@@ -794,7 +834,7 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
         data = query.data
         db = bot.state_store.database
         if data == "adm_yato":
-            settings = db.get_app_settings("delivery")
+            settings = await asyncio.to_thread(db.get_app_settings, "delivery")
             btn_on = bool(settings.get("button_enabled", False))
             cap_on = bool(settings.get("hide_caption", False))
             protect_on = bool(settings.get("protect_content", False))
@@ -905,7 +945,7 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
                 bot.primary_db_channel = int(base)
                 bot.archive_channel_id = int(base)
                 bot.file_storage.archive_channel_id = int(base)
-            _persist_db_registry(bot, registry)
+            await _persist_db_registry_async(bot, registry)
             await query.answer("Removed from future storage use; legacy link ID retained.")
             return await query.message.edit_text("✅ Channel removed from future storage selection. Its registry ID remains inactive so old, unindexed Yato links can still decode. Telegram messages and link records were not changed.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Archive Channels", callback_data="adm_yato_db_help")]]))
         if data.startswith("adm_yato_db_primary_"):
@@ -919,7 +959,7 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
                 return await query.answer("Channel is not registered as active.", show_alert=True)
             for cid, entry in registry.items():
                 entry["is_primary"] = int(cid) == channel_id
-            _persist_db_registry(bot, registry)
+            await _persist_db_registry_async(bot, registry)
             bot.primary_db_channel = channel_id
             bot.archive_channel_id = channel_id
             bot.file_storage.archive_channel_id = channel_id
@@ -939,16 +979,18 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
             new_active = not bool(info.get("is_active", True))
             if new_active:
                 try:
-                    await client.get_chat(channel_id)
-                    me = await client.get_me()
-                    member = await client.get_chat_member(channel_id, me.id)
+                    self_id = await _get_bot_user_id(client)
+                    _, member = await asyncio.gather(
+                        client.get_chat(channel_id),
+                        client.get_chat_member(channel_id, self_id),
+                    )
                     status = str(getattr(member, "status", "")).lower()
                     if not any(word in status for word in ("administrator", "owner", "creator")):
                         return await query.answer("Promote the bot to administrator in this channel first.", show_alert=True)
                 except Exception as exc:
                     return await query.answer(f"Could not activate channel: {str(exc)[:150]}", show_alert=True)
             info["is_active"] = new_active
-            _persist_db_registry(bot, registry)
+            await _persist_db_registry_async(bot, registry)
             await query.answer(f"Channel {'activated' if new_active else 'deactivated'}.")
             return await query.message.edit_text("✅ Archive channel status updated. Existing links remain mapped to their original channel.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Archive Channels", callback_data="adm_yato_db_help")]]))
         if data == "adm_yato_photos":
@@ -984,17 +1026,17 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
             await query.answer("Photo removed; text was retained.")
             return await query.message.edit_text("✅ Photo removed. Any saved caption/text remains.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Photos", callback_data="adm_yato_photos")]]))
         if data == "adm_yato_toggle_button":
-            value = not bool(db.get_app_setting("delivery", "button_enabled", False))
-            db.set_app_setting("delivery", "button_enabled", value)
+            value = not bool(await asyncio.to_thread(db.get_app_setting, "delivery", "button_enabled", False))
+            await asyncio.to_thread(db.set_app_setting, "delivery", "button_enabled", value)
         elif data == "adm_yato_toggle_caption":
-            value = not bool(db.get_app_setting("delivery", "hide_caption", False))
-            db.set_app_setting("delivery", "hide_caption", value)
+            value = not bool(await asyncio.to_thread(db.get_app_setting, "delivery", "hide_caption", False))
+            await asyncio.to_thread(db.set_app_setting, "delivery", "hide_caption", value)
         elif data == "adm_yato_toggle_protect":
-            value = not bool(db.get_app_setting("delivery", "protect_content", False))
-            db.set_app_setting("delivery", "protect_content", value)
+            value = not bool(await asyncio.to_thread(db.get_app_setting, "delivery", "protect_content", False))
+            await asyncio.to_thread(db.set_app_setting, "delivery", "protect_content", value)
         elif data == "adm_yato_toggle_archive_buttons":
-            value = not bool(db.get_app_setting("delivery", "disable_archive_buttons", True))
-            db.set_app_setting("delivery", "disable_archive_buttons", value)
+            value = not bool(await asyncio.to_thread(db.get_app_setting, "delivery", "disable_archive_buttons", True))
+            await asyncio.to_thread(db.set_app_setting, "delivery", "disable_archive_buttons", value)
         elif data == "adm_yato_db_help":
             await query.answer()
             return await query.message.edit_text(
@@ -1010,7 +1052,7 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Extra Features", callback_data="adm_yato")]]),
             )
         await query.answer("Setting updated.")
-        settings = db.get_app_settings("delivery")
+        settings = await asyncio.to_thread(db.get_app_settings, "delivery")
         reg = _db_registry(bot)
         lines = [f"{v.get('name', 'Archive')} — `{k}` {'(PRIMARY)' if v.get('is_primary') else ''}" for k, v in reg.items()]
         text = (
@@ -1034,8 +1076,6 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
             [InlineKeyboardButton("🔙 Admin Panel", callback_data="adm_back")],
         ]))
 
-    # Keep Yato additions in a higher-priority handler group, while the original
-    # ANIFLIX handler/filter sequence remains unchanged for all existing commands.
     command_handlers = [
         (ban_user, ["ban"]), (unban_user, ["unban"]),
         (add_premium, ["addpremium"]), (del_premium, ["delpremium"]),
@@ -1058,24 +1098,18 @@ def register_yato_features(bot, *, is_admin: Callable, is_owner: Callable,
     ]
     for callback, commands in command_handlers:
         bot.add_handler(MessageHandler(callback, filters.private & filters.command(commands)), group=-1)
-    # Complete the interactive /setabout and /setreply text/photo workflows.
-    # A dedicated earlier group lets this handler consume only when a pending
-    # edit exists, while normal commands continue through the original handlers.
     bot.add_handler(MessageHandler(pending_text_handler, filters.private & filters.incoming), group=-2)
-    # Await the next post/link for Yato-style direct archive-link generation.
     excluded = YATO_COMMANDS + ["cancel", "start", "getlink", "batch", "admin", "status", "users", "broadcast", "shortner", "shortener", "addadmin", "deladmin"]
     bot.add_handler(MessageHandler(link_session_message, filters.private & filters.incoming & ~filters.command(excluded)), group=-1)
     bot.add_handler(CallbackQueryHandler(yato_callback, filters.regex(r"^adm_yato(?:_|$)")), group=-1)
 
-    # Public FileStore-Yato behavior: attach a share-link button to new archive posts
-    # only when the admin explicitly enables it. Existing messages are never edited.
     async def archive_channel_post(client, message):
         channel_id = int(message.chat.id)
         registry = _db_registry(bot)
         info = registry.get(str(channel_id))
         if not info or not info.get("is_active", True):
             return
-        if bool(bot.state_store.database.get_app_setting("delivery", "disable_archive_buttons", True)):
+        if bool(await asyncio.to_thread(bot.state_store.database.get_app_setting, "delivery", "disable_archive_buttons", True)):
             return
         text_value = getattr(message, "text", None) or ""
         if text_value.startswith(("#ANIFLIX_STATE_STORE_V1#", "ANIFLIX_BATCH_V1:", "ANIFLIX_AUTO_BATCH_V1:")):
