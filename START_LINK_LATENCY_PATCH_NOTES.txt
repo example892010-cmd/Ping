@@ -1,0 +1,29 @@
+ANIFLIX FILE STORE BOT — FOLLOW-UP START-LINK LATENCY FIX
+
+This ZIP contains only the newly changed file and its regression test.
+
+Change
+------
+When the URL shortener is disabled, file-link clicks no longer make an
+unnecessary premium-user MongoDB lookup. Shortener settings and any required
+premium lookup run in worker threads so synchronous database calls do not
+block the Pyrogram asyncio event loop.
+
+Preserved
+--------
+- Existing deep-link formats and stored MongoDB records.
+- FSUB membership enforcement and join-request handling.
+- Existing direct Telegram copy_message delivery for a single file.
+- Existing batch delivery order, protection, caption, buttons and auto-delete.
+- Shortener behavior when enabled, including owner/premium/bypass exemptions.
+- No archive-data or database-schema changes.
+
+Verification
+------------
+- Python compilation: passed.
+- Delivery-speed regression tests: 7 passed.
+- No live Telegram or authenticated MongoDB integration test was possible.
+
+This reduces avoidable bot-side waiting before Telegram accepts a file send.
+It cannot increase Telegram CDN download bandwidth or the recipient's network
+speed after the message has been delivered.

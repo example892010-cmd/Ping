@@ -592,10 +592,22 @@ async def _process_start_payload(client: Client, user_id: int, message: Message,
     if is_verified_short_link:
         return await _deliver_start_payload(client, user_id, message, original_param)
 
-    shortener = _url_shortener_settings()
-    exempt_users = set(shortener.get("bypass_users", []))
-    is_exempt = (user_id == bot.settings.owner_id or user_id in exempt_users
-                 or bot.state_store.database.is_user_premium(user_id))
+    # The shortener is disabled by default. Do not perform a premium-user
+    # MongoDB lookup for every ordinary file click when it cannot affect the
+    # result. Keep the settings read off the asyncio event loop as well.
+    shortener = await asyncio.to_thread(_url_shortener_settings)
+    if shortener["enabled"]:
+        exempt_users = set(shortener.get("bypass_users", []))
+        is_exempt = (
+            user_id == bot.settings.owner_id
+            or user_id in exempt_users
+            or await asyncio.to_thread(
+                bot.state_store.database.is_user_premium, user_id
+            )
+        )
+    else:
+        is_exempt = True
+
     if shortener["enabled"] and not is_exempt:
         if not shortener.get("domain") or not shortener.get("api_key"):
             return await message.reply_text(
