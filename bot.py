@@ -81,7 +81,7 @@ class AniflixBot(Client):
             api_id=self.settings.api_id,
             api_hash=self.settings.api_hash,
             bot_token=self.settings.bot_token,
-            workers=8
+            workers=32
         )
         self.archive_channel_id = self.settings.archive_channel_id
         self.db_channels = {}
@@ -722,6 +722,10 @@ async def _has_recorded_pending_fsub_request(client: Client, channel_id: int, us
         return False
 
 
+# Timed FSUB invites are reused while at least half of their lifetime remains.
+_TIMED_INVITES: Dict = {}
+
+
 async def check_fsub(client: Client, user_id: int) -> List[Dict]:
     """Check every FSUB channel concurrently without weakening verification.
 
@@ -757,13 +761,21 @@ async def check_fsub(client: Client, user_id: int) -> List[Dict]:
                 timer_minutes = int(waiting.get("timer_minutes") or 0)
                 if timer_minutes > 0:
                     try:
-                        invite_kwargs = {
-                            "chat_id": channel_id,
-                            "creates_join_request": is_request_channel,
-                            "expire_date": datetime.now(timezone.utc) + timedelta(minutes=timer_minutes),
-                        }
-                        fresh_invite = await client.create_chat_invite_link(**invite_kwargs)
-                        waiting["runtime_link"] = fresh_invite.invite_link
+                        key = (channel_id, is_request_channel, timer_minutes)
+                        cached = _TIMED_INVITES.get(key)
+                        if cached and cached[1] - time.time() > timer_minutes * 30:
+                            waiting["runtime_link"] = cached[0]
+                        else:
+                            invite_kwargs = {
+                                "chat_id": channel_id,
+                                "creates_join_request": is_request_channel,
+                                "expire_date": datetime.now(timezone.utc) + timedelta(minutes=timer_minutes),
+                            }
+                            fresh_invite = await client.create_chat_invite_link(**invite_kwargs)
+                            waiting["runtime_link"] = fresh_invite.invite_link
+                            _TIMED_INVITES[key] = (
+                                fresh_invite.invite_link, invite_kwargs["expire_date"].timestamp()
+                            )
                     except Exception as exc:
                         waiting["invite_unavailable"] = True
                         logger.warning("Could not create timed FSUB invite for channel %s: %s", channel_id, exc)
