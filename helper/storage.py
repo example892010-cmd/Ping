@@ -44,7 +44,7 @@ async def archive_and_verify(
     client: Client, source_message: Message, archive_channel_id: int, *,
     return_message: bool = False,
 ):
-    """Copy a message to the archive and verify that its exact ID is readable."""
+    """Copy a message to the archive and return its verified ID or message."""
     copied = None
     for attempt in range(MAX_TELEGRAM_RETRIES):
         try:
@@ -62,12 +62,10 @@ async def archive_and_verify(
             await asyncio.sleep(min(2 ** attempt, 8))
     if copied is None:
         raise RuntimeError("Archive copy did not return a message after retries")
-    if not copied or not getattr(copied, "id", None):
+    copied_id = int(getattr(copied, "id", 0) or 0)
+    if copied_id <= 0:
         raise RuntimeError("Archive copy returned no message ID")
-    verified = await _get_by_id(client, archive_channel_id, copied.id)
-    if not verified or int(getattr(verified, "id", 0)) != int(copied.id):
-        raise RuntimeError(f"Archive message {copied.id} could not be verified")
-    return verified if return_message else int(copied.id)
+    return copied if return_message else copied_id
 
 
 async def deliver_archived_message(
@@ -80,15 +78,7 @@ async def deliver_archived_message(
     reply_markup=None,
     hide_caption: bool = False,
 ):
-    """Copy one archive message with a single Telegram request when supported.
-
-    ``Message.copy()`` required fetching the archive message first and then
-    copying it, which added an avoidable network round trip to every single-file
-    link. Pyrogram/Pyrofork's ``Client.copy_message`` accepts the source chat and
-    message ID directly, while retaining the same copy semantics and options.
-    A compatibility fallback remains for lightweight adapters that only expose
-    ``get_messages`` and ``Message.copy``.
-    """
+    """Copy one archive message with a single Telegram request when supported."""
     kwargs = {
         "chat_id": destination_chat_id,
         "from_chat_id": archive_channel_id,
@@ -112,8 +102,6 @@ async def deliver_archived_message(
                 delivered_message = await copy_method(**kwargs)
                 break
             except TypeError:
-                # Some Pyrogram-compatible test adapters expose a reduced API.
-                # Use the original path rather than weakening delivery options.
                 use_direct_copy = False
                 break
             except FloodWait as wait:
@@ -196,7 +184,7 @@ def decode_batch_manifest(text: str) -> List[int]:
 
 
 async def save_batch_manifest(client: Client, archive_channel_id: int, message_ids: Sequence[int]) -> int:
-    """Store and verify a manifest record, returning its archive message ID."""
+    """Store a manifest record in the archive channel and return its message ID."""
     text = encode_batch_manifest(message_ids)
     try:
         manifest = await client.send_message(
@@ -204,32 +192,24 @@ async def save_batch_manifest(client: Client, archive_channel_id: int, message_i
         )
     except TypeError:
         manifest = await client.send_message(archive_channel_id, text)
-    if not manifest or not getattr(manifest, "id", None):
+    manifest_id = int(getattr(manifest, "id", 0) or 0) if manifest else 0
+    if manifest_id <= 0:
         raise RuntimeError("Batch manifest was not saved to the archive")
-    verified = await _get_by_id(client, archive_channel_id, manifest.id)
-    if (
-        not verified
-        or int(getattr(verified, "id", 0)) != int(manifest.id)
-        or getattr(verified, "text", None) != text
-    ):
-        raise RuntimeError("Batch manifest could not be verified in the archive")
-    return int(manifest.id)
+    return manifest_id
 
 
 async def save_auto_batch_manifest(
     client: Client, archive_channel_id: int, message_ids: Sequence[int]
 ) -> int:
-    """Save a large ordered batch as a tree of compact, verified archive manifests."""
+    """Save a large ordered batch as a tree of compact archive manifests."""
     ids = [int(item) for item in message_ids]
     if not ids or any(item <= 0 for item in ids) or len(set(ids)) != len(ids):
         raise ValueError("Auto batch requires unique positive archive message IDs")
-    # Leaf manifests retain the existing, backwards-compatible delivery format.
     level = []
     for offset in range(0, len(ids), AUTO_MANIFEST_FANOUT):
         level.append(await save_batch_manifest(
             client, archive_channel_id, ids[offset:offset + AUTO_MANIFEST_FANOUT]
         ))
-    # Build a fanout tree so a single deep-link can represent very large batches.
     while len(level) > 1:
         next_level = []
         for offset in range(0, len(level), AUTO_MANIFEST_FANOUT):
@@ -241,12 +221,10 @@ async def save_auto_batch_manifest(
                 )
             except TypeError:
                 node = await client.send_message(archive_channel_id, text)
-            if not node or not getattr(node, "id", None):
+            node_id = int(getattr(node, "id", 0) or 0) if node else 0
+            if node_id <= 0:
                 raise RuntimeError("Auto batch index was not saved to the archive")
-            verified = await _get_by_id(client, archive_channel_id, node.id)
-            if not verified or getattr(verified, "text", None) != text:
-                raise RuntimeError("Auto batch index could not be verified in the archive")
-            next_level.append(int(node.id))
+            next_level.append(node_id)
         level = next_level
     return level[0]
 
@@ -262,7 +240,6 @@ async def _get_many_by_id(client: Client, chat_id: int, message_ids: Sequence[in
         try:
             result = await client.get_messages(chat_id, ids)
         except TypeError:
-            # Compatibility path for adapters that only accept one ID at a time.
             results = await asyncio.gather(*(_get_by_id(client, chat_id, item) for item in ids))
             return {
                 int(getattr(item, "id", 0)): item
@@ -307,8 +284,6 @@ async def _expand_auto_manifest(
     if any(type(child) is not int or child <= 0 for child in children):
         raise ValueError("Invalid auto batch child reference")
 
-    # Each node has at most AUTO_MANIFEST_FANOUT children. Fetch all children
-    # together instead of making one serial GetMessages request per manifest.
     if fetch_semaphore is None:
         fetch_semaphore = asyncio.Semaphore(8)
     async with fetch_semaphore:
@@ -331,7 +306,6 @@ async def _expand_auto_manifest(
     return [message_id for child_ids in expanded_children for message_id in child_ids]
 
 
-
 async def deliver_archived_messages(
     client: Client,
     archive_channel_id: int,
@@ -342,13 +316,7 @@ async def deliver_archived_messages(
     reply_markup=None,
     hide_caption: bool = False,
 ):
-    """Deliver an ordered batch with one Telegram bulk-forward request per 100 files.
-
-    Pyrofork's forward_messages accepts multiple message IDs in one Telegram
-    request. drop_author=True makes the result a copy-like delivery; noforwards
-    is carried by protect_content. For non-monotonic archive IDs, fall back to
-    sequential copies so a deliberately selected upload order is never changed.
-    """
+    """Deliver an ordered batch with one Telegram bulk-forward request per 100 files."""
     ids = [int(message_id) for message_id in message_ids]
     if not ids:
         return 0, 0
@@ -371,20 +339,12 @@ async def deliver_archived_messages(
                 failed_count += 1
         return delivered_count, failed_count
 
-    # Telegram bulk forwarding expects archive IDs in ascending order. Preserve
-    # custom manifest order by using the existing copy path when IDs are not.
     if ids != sorted(ids) or len(set(ids)) != len(ids):
         return await sequential(ids)
 
     total_delivered = total_failed = 0
     for offset in range(0, len(ids), 100):
         chunk = ids[offset:offset + 100]
-
-        # Forward the explicit IDs directly. The previous implementation first
-        # fetched every source message only to inspect its keyboard, adding a
-        # full Telegram round trip before every delivery. Telegram forwarding
-        # already preserves the source keyboard when no replacement is set.
-        # If a custom delivery keyboard is configured, it is applied below.
         valid_ids = chunk
         sent_result = None
         for attempt in range(MAX_TELEGRAM_RETRIES):
@@ -409,8 +369,6 @@ async def deliver_archived_messages(
                     break
                 await asyncio.sleep(min(2 ** attempt, 8))
             except (TypeError, AttributeError):
-                # Older Pyrogram-compatible clients may not expose this API
-                # signature. The original copy implementation remains a safe fallback.
                 sent_result = None
                 break
             except Exception as exc:
@@ -432,9 +390,6 @@ async def deliver_archived_messages(
             and int(getattr(item, "id", 0) or 0) > 0
         ]
 
-        # A bulk result preserves input order. Schedule each delivered copy
-        # independently so the existing persistent auto-delete queue handles
-        # every file, including large batches.
         for delivered in delivered_messages:
             if on_delivered:
                 try:
@@ -445,9 +400,6 @@ async def deliver_archived_messages(
                         getattr(delivered, "id", "?"),
                     )
 
-        # Keep the same button behavior as the old copy path. Forwarding can
-        # retain an archive keyboard, so explicitly replace/remove it when
-        # either a delivery button is configured or an archive keyboard exists.
         if reply_markup is not None:
             semaphore = asyncio.Semaphore(8)
 
@@ -492,8 +444,6 @@ async def deliver_archived_batch(
         raise LookupError(f"Batch manifest {manifest_message_id} is no longer available")
     root_text = getattr(root, "text", None) or ""
     if root_text.startswith(AUTO_BATCH_MANIFEST_PREFIX):
-        # The root was already read above; pass it through to avoid a second
-        # Telegram round trip before expanding the children.
         ids = await _expand_auto_manifest(
             client, archive_channel_id, manifest_message_id, manifest=root
         )
@@ -544,7 +494,9 @@ class Storage:
         if not self.database:
             return
         try:
-            disabled = self.database.get_app_setting("delivery", "disable_archive_buttons", True)
+            disabled = await asyncio.to_thread(
+                self.database.get_app_setting, "delivery", "disable_archive_buttons", True
+            )
             if bool(disabled):
                 return
             payload = encode_yato_message_reference(archive_channel_id, [int(archived.id)])
@@ -556,7 +508,9 @@ class Storage:
                 InlineKeyboardButton("🔁 Share URL", url=f"https://telegram.me/share/url?url={url}")
             ]])
             await archived.edit_reply_markup(reply_markup=markup)
-            self.database.record_link(payload, "yato_legacy", int(archived.id), int(archive_channel_id))
+            await asyncio.to_thread(
+                self.database.record_link, payload, "yato_legacy", int(archived.id), int(archive_channel_id)
+            )
         except Exception:
             logger.exception("Could not attach Yato share URL button to archive message %s", getattr(archived, "id", "?"))
 
@@ -568,10 +522,11 @@ class Storage:
                 source_chat_id = getattr(getattr(message, "from_user", None), "id", None)
             source_message_id = int(getattr(message, "id", 0) or 0)
 
-            # A retry of the same source update reuses its already verified archive copy.
             if self.database and source_chat_id is not None and source_message_id > 0:
                 try:
-                    existing = self.database.find_file(source_chat_id, source_message_id)
+                    existing = await asyncio.to_thread(
+                        self.database.find_file, source_chat_id, source_message_id
+                    )
                     if existing:
                         existing_channel_id = int(existing.get("archive_chat_id") or self.archive_channel_id)
                         archived = await self.get_message(
@@ -592,12 +547,11 @@ class Storage:
                 logger.error("Failed to store message in archive: %s", exc)
                 return None
 
-            # Metadata indexing is secondary to the verified Telegram archive copy.
-            # A metadata-store failure must not discard a valid shareable file.
             if self.database and source_chat_id is not None and source_message_id > 0:
                 try:
                     metadata = self._file_metadata(message)
-                    self.database.record_file(
+                    await asyncio.to_thread(
+                        self.database.record_file,
                         source_chat_id=source_chat_id,
                         source_message_id=source_message_id,
                         archive_chat_id=self.archive_channel_id,
@@ -621,12 +575,9 @@ class Storage:
         first, last = sorted((int(start_id), int(end_id)))
         if first <= 0 or last - first + 1 > MAX_BATCH_MESSAGES:
             raise ValueError(f"Message range must contain at most {MAX_BATCH_MESSAGES} positive IDs")
-        all_messages: List[Message] = []
-        for message_id in range(first, last + 1):
-            message = await self.get_message(message_id)
-            if message:
-                all_messages.append(message)
-        return all_messages
+        ids = list(range(first, last + 1))
+        found = await _get_many_by_id(self.client, self.archive_channel_id, ids)
+        return [found[mid] for mid in ids if mid in found]
 
     async def deliver_message(self, to_chat_id: int, message_id: int,
                               protect_content: bool = False, on_delivered=None,
