@@ -188,6 +188,18 @@ class StateStore:
         self.database.save_state(data, rev)
         self._save_local_state(data, rev, msg_id)
 
+    def save_later(self, delay: float = 60) -> None:
+        """Group frequent small changes into one save instead of one per click."""
+        task = getattr(self, "_pending_save", None)
+        if task is None or task.done():
+            self._pending_save = asyncio.create_task(self._delayed_save(delay))
+
+    async def _delayed_save(self, delay: float) -> None:
+        await asyncio.sleep(delay)
+        # Clear first so changes made during this save schedule another one.
+        self._pending_save = None
+        await self.save_state()
+
     async def save_state(self) -> None:
         """Persist MongoDB first, then local cache and the legacy Telegram state record."""
         async with self._save_lock:
@@ -260,7 +272,7 @@ class StateStore:
         stats = self.state.setdefault("stats", dict(DEFAULT_STATE["stats"]))
         for key, value in kwargs.items():
             stats[key] = stats.get(key, 0) + value
-        await self.save_state()
+        self.save_later()
 
     def get_admins(self) -> list:
         return self.state.get("admins", [])
@@ -393,7 +405,7 @@ class StateStore:
                 channel_stats["closed"] = sorted(closed)
                 changed = True
         if changed:
-            await self.save_state()
+            self.save_later()
 
     def get_fsub_counts(self, channel_id: int) -> Dict[str, int]:
         key = str(int(channel_id))
@@ -441,7 +453,10 @@ class StateStore:
             profiles[str(user_id)] = profile
             stats = self.state.setdefault("stats", dict(DEFAULT_STATE["stats"]))
             stats["total_users"] = len(users_list)
-            await self.save_state()
+            self.save_later()
 
     def close(self) -> None:
+        task = getattr(self, "_pending_save", None)
+        if task is not None and not task.done():
+            task.cancel()  # bot.stop() has already saved the latest state.
         self.database.close()
