@@ -1,0 +1,62 @@
+ANIFLIX FILE STORE BOT — DELIVERY SPEED PATCH
+
+Apply
+-----
+Extract this ZIP into the root folder of your existing Ping-main repository and
+allow it to overwrite the matching files. The ZIP contains only the files changed
+for this patch (plus its regression tests and this note).
+
+What changed
+------------
+1. The /start file-delivery path now runs the independent MongoDB link-record and
+   delivery-setting reads concurrently in worker threads. The banned-user lookup
+   is also moved off the asyncio event loop.
+2. User-profile persistence and unique-link-click analytics are recorded after
+   link processing instead of delaying the first file send.
+3. The per-file delivery callback now only records delivered Message objects in
+   memory. It no longer performs a synchronous MongoDB write between batch files.
+4. Auto-delete jobs for a complete retrieval are persisted with one MongoDB
+   bulk_write (or one SQLite transaction for the legacy adapter), while retaining
+   the common deadline and warning-message behavior.
+5. Existing direct Telegram copy_message delivery for single files and bulk
+   forward_messages delivery for ordered batches are retained. No file is
+   downloaded and uploaded again by this optimization.
+
+Preserved
+---------
+- Existing deep-link formats and stored MongoDB records.
+- Archive channel configuration and source messages.
+- FSUB checks and join-request handling.
+- File ordering, protection setting, hidden-caption setting, and delivery button.
+- Auto-delete duration, warning text, and deletion worker behavior.
+- Existing bot commands and deployment configuration.
+
+Changed files
+-------------
+bot.py
+helper/mongo_store.py
+helper/sqlite_store.py
+tests/test_config_and_deployment.py
+tests/test_delivery_auto_delete_sqlite.py
+tests/test_delivery_speed.py                 [new regression tests]
+tests/test_mongo_bulk_deletion.py             [new regression tests]
+tests/test_yato_feature_registration.py
+
+Verification
+------------
+- Python compilation: passed.
+- Focused delivery/configuration regression suite: 81 passed, 27 subtests passed.
+- Full repository suite in this local environment: 109 passed, 32 subtests passed,
+  with 5 pre-existing FSUB-statistics test failures. The same 5 failures also occur
+  against the untouched original ZIP.
+- The local environment did not have the real Pyrogram/PyMongo packages available,
+  and package installation was blocked by network access. The full suite therefore
+  used temporary local import stubs for those unavailable dependencies. No live
+  Telegram send or authenticated MongoDB integration test was possible here.
+
+Important speed limitation
+--------------------------
+This patch reduces bot-side delay before and during Telegram message delivery.
+Once Telegram has delivered a file message, the actual file-download throughput
+is controlled by Telegram's file delivery/CDN path and the recipient's network
+and device; the bot cannot force that download bandwidth higher.

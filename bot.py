@@ -847,24 +847,29 @@ AUTO_DELETE_DEFAULTS = {
 }
 
 
-def _delivery_protect_content() -> bool:
+def _delivery_protect_content(settings: Optional[Dict] = None) -> bool:
     """Yato-compatible toggle; default remains False to preserve ANIFLIX delivery."""
     try:
+        if settings is not None:
+            return bool(settings.get("protect_content", False))
         return bool(bot.state_store.database.get_app_setting("delivery", "protect_content", False))
     except Exception:
         return False
 
 
-def _delivery_hide_caption() -> bool:
+def _delivery_hide_caption(settings: Optional[Dict] = None) -> bool:
     try:
+        if settings is not None:
+            return bool(settings.get("hide_caption", False))
         return bool(bot.state_store.database.get_app_setting("delivery", "hide_caption", False))
     except Exception:
         return False
 
 
-def _delivery_reply_markup():
+def _delivery_reply_markup(settings: Optional[Dict] = None):
     try:
-        settings = bot.state_store.database.get_app_settings("delivery")
+        if settings is None:
+            settings = bot.state_store.database.get_app_settings("delivery")
         enabled = bool(settings.get("button_enabled", False))
         label = str(settings.get("button_label", "")).strip()[:64]
         url = str(settings.get("button_url", "")).strip()
@@ -925,14 +930,16 @@ def _schedule_delivered_message_deletion(
     delivered_message: Message,
     retrieval_link: Optional[str] = None,
     delete_at: Optional[float] = None,
+    settings: Optional[Dict] = None,
 ) -> None:
     """Queue only the user's delivered copy, never its archive-channel source."""
-    settings = _auto_delete_settings()
+    if settings is None:
+        settings = _auto_delete_settings()
     if not settings["enabled"]:
         return
     chat_id = int(getattr(getattr(delivered_message, "chat", None), "id", 0) or 0)
     message_id = int(getattr(delivered_message, "id", 0) or 0)
-    if chat_id <= 0 or message_id <= 0:
+    if chat_id == 0 or message_id <= 0:
         return
     deadline = float(delete_at or (time.time() + settings["minutes"] * 60))
     database = bot.state_store.database
@@ -960,22 +967,77 @@ def _auto_delete_duration_label(minutes: int) -> str:
     return f"{minutes} minute" if minutes == 1 else f"{minutes} minutes"
 
 
+def _schedule_delivered_messages_deletion(
+    delivered_messages: List[Message],
+    retrieval_link: str,
+    delete_at: float,
+    settings: Dict,
+) -> None:
+    """Persist one delivery's deletion jobs in a single database operation when supported."""
+    if not settings["enabled"] or not delivered_messages:
+        return
+
+    jobs = []
+    for delivered in delivered_messages:
+        chat_id = int(getattr(getattr(delivered, "chat", None), "id", 0) or 0)
+        message_id = int(getattr(delivered, "id", 0) or 0)
+        if chat_id != 0 and message_id > 0:
+            jobs.append({
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "delete_at": float(delete_at),
+            })
+
+    if not jobs:
+        return
+
+    database = bot.state_store.database
+    bulk_scheduler = getattr(database, "schedule_message_deletions", None)
+    if callable(bulk_scheduler):
+        bulk_scheduler(jobs, retrieval_link=retrieval_link)
+    else:
+        # Keep adapters implementing only the original single-record API working.
+        for job in jobs:
+            try:
+                database.schedule_message_deletion(
+                    job["chat_id"], job["message_id"], job["delete_at"], retrieval_link
+                )
+            except TypeError:
+                database.schedule_message_deletion(
+                    job["chat_id"], job["message_id"], job["delete_at"]
+                )
+
+    # The worker normally starts during bot startup. If it ever stopped
+    # unexpectedly, ensure a newly scheduled delivery can restart it.
+    global AUTO_DELETE_WORKER_TASK
+    if AUTO_DELETE_WORKER_TASK is None or AUTO_DELETE_WORKER_TASK.done():
+        try:
+            AUTO_DELETE_WORKER_TASK = asyncio.create_task(_auto_delete_worker())
+        except RuntimeError:
+            logger.exception("Could not start auto-delete worker from delivery handler")
+
+
 async def _finish_delivery_auto_delete(
     client: Client,
     user_id: int,
     delivered_messages: List[Message],
     retrieval_link: str,
+    settings: Optional[Dict] = None,
 ) -> None:
     """Give every delivered copy and its warning one common deletion deadline."""
-    settings = _auto_delete_settings()
-    if not settings["enabled"] or not delivered_messages:
+    if not delivered_messages:
+        return
+    if settings is None:
+        settings = _auto_delete_settings()
+    if not settings["enabled"]:
         return
 
-    # Start the countdown after the complete batch has been delivered. This
-    # makes the displayed warning accurate even for large batches.
+    # Start the countdown after the complete batch has been delivered. A bulk
+    # upsert avoids one synchronous MongoDB round trip per file.
     deadline = time.time() + settings["minutes"] * 60
-    for delivered in delivered_messages:
-        _schedule_delivered_message_deletion(delivered, retrieval_link, deadline)
+    _schedule_delivered_messages_deletion(
+        delivered_messages, retrieval_link, deadline, settings
+    )
 
     if not settings["warning_enabled"]:
         return
@@ -990,7 +1052,9 @@ async def _finish_delivery_auto_delete(
         warning = await client.send_message(user_id, warning_text, parse_mode=None)
         # Warning is removed with the files, but must not trigger a second
         # retrieval notice when the deletion worker processes it.
-        _schedule_delivered_message_deletion(warning, retrieval_link=None, delete_at=deadline)
+        _schedule_delivered_message_deletion(
+            warning, retrieval_link=None, delete_at=deadline, settings=settings
+        )
     except Exception:
         logger.exception("Could not send the auto-delete warning to user %s", user_id)
 
@@ -1140,14 +1204,11 @@ async def _deliver_start_payload(client: Client, user_id: int, message: Message,
     delivered_messages: List[Message] = []
     auto_delete_finalized = False
 
-    def track_delivered_message(delivered: Message) -> Message:
+    def on_delivered(delivered: Message) -> None:
+        # This callback runs between Telegram sends. Keep it memory-only: do not
+        # block the batch on synchronous MongoDB writes for each delivered file.
         if delivered:
             delivered_messages.append(delivered)
-        return delivered
-
-    on_delivered = lambda delivered: _schedule_delivered_message_deletion(
-        track_delivered_message(delivered), _retrieval_link(param)
-    )
 
     async def finalize_delivery() -> None:
         nonlocal auto_delete_finalized
@@ -1164,11 +1225,40 @@ async def _deliver_start_payload(client: Client, user_id: int, message: Message,
             logger.exception("Could not finalize delivery auto-delete for user %s", user_id)
 
     try:
-        link_record = bot.state_store.database.get_link(param) if hasattr(bot.state_store.database, "get_link") else None
+        database = bot.state_store.database
+        link_reader = getattr(database, "get_link", None)
+        settings_reader = getattr(database, "get_app_settings", None)
+
+        # MongoDB calls are synchronous. Run the independent link lookup and
+        # delivery-settings lookup together in worker threads so neither blocks
+        # Pyrogram's event loop and the two network round trips overlap.
+        link_task = (
+            asyncio.to_thread(link_reader, param)
+            if callable(link_reader) else asyncio.sleep(0, result=None)
+        )
+        settings_task = (
+            asyncio.to_thread(settings_reader, "delivery")
+            if callable(settings_reader) else asyncio.sleep(0, result={})
+        )
+        link_result, settings_result = await asyncio.gather(
+            link_task, settings_task, return_exceptions=True
+        )
+        if isinstance(link_result, BaseException):
+            raise link_result
+        if isinstance(settings_result, asyncio.CancelledError):
+            raise settings_result
+        if isinstance(settings_result, Exception):
+            logger.warning("Could not load delivery settings: %s", settings_result)
+            delivery_settings = {}
+        else:
+            delivery_settings = settings_result if isinstance(settings_result, dict) else {}
+
+        link_record = link_result
         archive_channel_id = int((link_record or {}).get("archive_chat_id") or bot.settings.archive_channel_id)
         retrieval_link = _retrieval_link(param)
-        delivery_markup = _delivery_reply_markup()
-        hide_caption = _delivery_hide_caption()
+        delivery_markup = _delivery_reply_markup(delivery_settings)
+        hide_caption = _delivery_hide_caption(delivery_settings)
+        protect_content = _delivery_protect_content(delivery_settings)
         # Read FileStore-Yato legacy get-<channel*message-id> links in addition
         # to every established ANIFLIX payload format.
         registered_ids = [int(bot.settings.archive_channel_id)]
@@ -1185,7 +1275,7 @@ async def _deliver_start_payload(client: Client, user_id: int, message: Message,
                 yato_channel_id,
                 yato_message_ids,
                 user_id,
-                _delivery_protect_content(),
+                protect_content,
                 on_delivered=on_delivered,
                 reply_markup=delivery_markup,
                 hide_caption=hide_caption,
@@ -1206,7 +1296,7 @@ async def _deliver_start_payload(client: Client, user_id: int, message: Message,
                     archive_channel_id,
                     manifest_id,
                     user_id,
-                    _delivery_protect_content(),
+                    protect_content,
                     on_delivered=on_delivered,
                     reply_markup=delivery_markup,
                     hide_caption=hide_caption,
@@ -1231,7 +1321,7 @@ async def _deliver_start_payload(client: Client, user_id: int, message: Message,
                 archive_channel_id,
                 list(range(start_id, end_id + 1)),
                 user_id,
-                _delivery_protect_content(),
+                protect_content,
                 on_delivered=on_delivered,
                 reply_markup=delivery_markup,
                 hide_caption=hide_caption,
@@ -1248,7 +1338,7 @@ async def _deliver_start_payload(client: Client, user_id: int, message: Message,
 
         message_id = decode_message_id(param)
         if not await bot.file_storage.deliver_message(
-            user_id, message_id, _delivery_protect_content(),
+            user_id, message_id, protect_content,
             on_delivered=on_delivered,
             reply_markup=delivery_markup,
             hide_caption=hide_caption,
@@ -1390,33 +1480,51 @@ def _record_link_click(param: str, user) -> None:
 
 async def start_handler(client: Client, message: Message):
     user_id = message.from_user.id
-    await bot.state_store.record_user(
-        user_id,
-        first_name=getattr(message.from_user, "first_name", "") or "",
-        last_name=getattr(message.from_user, "last_name", "") or "",
-        username=getattr(message.from_user, "username", "") or "",
+    async def record_start_user() -> None:
+        try:
+            await bot.state_store.record_user(
+                user_id,
+                first_name=getattr(message.from_user, "first_name", "") or "",
+                last_name=getattr(message.from_user, "last_name", "") or "",
+                username=getattr(message.from_user, "username", "") or "",
+            )
+        except Exception:
+            # User-profile analytics must not prevent an otherwise valid link
+            # from delivering its file.
+            logger.exception("Could not update user profile for %s", user_id)
+
+    is_banned = await asyncio.to_thread(
+        bot.state_store.database.is_user_banned, user_id
     )
-    if bot.state_store.database.is_user_banned(user_id):
+    if is_banned:
+        await record_start_user()
         return await message.reply_text("⛔ You are blocked from using this bot.")
     args = getattr(message, "command", []) or []
     if len(args) > 1:
         param = args[1]
-        _record_link_click(param, message.from_user)
-        unjoined = await check_fsub(client, user_id)
-        if unjoined:
-            fsub_text = bot.state_store.get("fsub_message")
-            default_fsub_text = (
-                "⚠️ **Access Denied!**\n\n"
-                "You must join our official channels to access files stored here.\n"
-                "Join each channel below and tap **Try Again**."
-            )
-            return await _reply_configured_message(
-                message,
-                fsub_text,
-                default_text=default_fsub_text,
-                reply_markup=get_fsub_keyboard(unjoined, redirect_data=param),
-            )
-        return await _process_start_payload(client, user_id, message, param)
+        try:
+            unjoined = await check_fsub(client, user_id)
+            if unjoined:
+                fsub_text = bot.state_store.get("fsub_message")
+                default_fsub_text = (
+                    "⚠️ **Access Denied!**\n\n"
+                    "You must join our official channels to access files stored here.\n"
+                    "Join each channel below and tap **Try Again**."
+                )
+                return await _reply_configured_message(
+                    message,
+                    fsub_text,
+                    default_text=default_fsub_text,
+                    reply_markup=get_fsub_keyboard(unjoined, redirect_data=param),
+                )
+            return await _process_start_payload(client, user_id, message, param)
+        finally:
+            # These writes are not prerequisites for serving the archive file.
+            # Do them after Telegram has accepted the delivery so a slow MongoDB
+            # update or legacy state-message edit cannot hold up the file send.
+            await asyncio.to_thread(_record_link_click, param, message.from_user)
+            await record_start_user()
+    await record_start_user()
     return await _reply_welcome(message, message.from_user.first_name)
 
 
